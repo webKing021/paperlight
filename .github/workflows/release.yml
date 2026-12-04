@@ -11,16 +11,18 @@ on:
 permissions:
   contents: write
 
-# Actions from outside GitHub are pinned to an exact commit, because this workflow holds the
-# key that signs updates: a tag such as @v2 can be moved to different code, a commit cannot.
+# Every action is pinned to an exact commit, because this workflow holds the key that signs
+# updates: a tag such as @v2 can be moved to different code, a commit cannot. Dependabot
+# (.github/dependabot.yml) proposes newer commits once a month.
+# npm runs with --ignore-scripts so that no package can run its own code while installing.
 
 jobs:
   release:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
 
@@ -33,7 +35,7 @@ jobs:
           save-if: false
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       # The tag name reaches the scripts through an environment variable, never pasted into
       # the script text, so a tag with odd characters can't run as code.
@@ -89,14 +91,14 @@ jobs:
     # The oldest supported Ubuntu, so the packages run on older distributions too.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
 
@@ -108,7 +110,7 @@ jobs:
           save-if: false
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build the packages and add them to the draft
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
