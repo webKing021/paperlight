@@ -1,6 +1,7 @@
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
+import { api } from "../lib/api";
 import { IS_WINDOWS } from "../lib/platform";
 import { useUi } from "./ui";
 
@@ -8,7 +9,17 @@ import { useUi } from "./ui";
  * In-app updates. New versions are published on GitHub Releases with a signed latest.json;
  * Paperlight reads it a few seconds after each launch and at most twice a day after that (one
  * small request, no timers while idle) and downloads nothing until the user chooses "Update now".
+ *
+ * On Linux the same check only tells the user that a new version is out: there is no in-app
+ * installer there yet, so "Get the update" opens the releases page and nothing is downloaded.
  */
+
+/**
+ * latest.json lists installers for Windows only. Every release carries the Linux packages
+ * too (a release is published only once all of them are attached), so on Linux the Windows
+ * entry is read for its version number and release notes. Its installer is never used there.
+ */
+const NOTICE_TARGET = "windows-x86_64";
 export type UpdateStatus =
   | { state: "idle" }
   | { state: "checking" }
@@ -101,7 +112,7 @@ export const useUpdates = create<UpdateState>((set, get) => ({
     // Background checks keep showing what is known (no flicker of the sidebar entry).
     if (manual) set({ status: { state: "checking" } });
     try {
-      const update = await check();
+      const update = await check(IS_WINDOWS ? undefined : { target: NOTICE_TARGET });
       manual = manual || askedMeanwhile;
       await pending?.close().catch(() => {});
       pending = update;
@@ -124,6 +135,12 @@ export const useUpdates = create<UpdateState>((set, get) => ({
     }
   },
   install: async () => {
+    if (!IS_WINDOWS) {
+      // What was found is a version number, not something this system can install.
+      set({ dialogOpen: false });
+      api.openWebsite("releases").catch((e) => useUi.getState().toast(String(e), "error"));
+      return;
+    }
     const update = pending;
     if (!update) {
       // Nothing downloadable behind the offer (e.g. it was withdrawn): look again instead.
@@ -170,14 +187,12 @@ function describe(e: unknown): string {
 
 /** Checks in the background when automatic checks are on and the last one is old enough. */
 export function autoCheck() {
-  if (!IS_WINDOWS) return; // no in-app updater on Linux yet (see Settings → About)
   const { auto, checkedAt, checkNow } = useUpdates.getState();
   if (auto && (!checkedAt || Date.now() - checkedAt > INTERVAL)) checkNow();
 }
 
 /** Main window only: a check shortly after launch, then when the window comes back. */
 export function wireUpdates() {
-  if (!IS_WINDOWS) return () => {};
   const timer = setTimeout(() => {
     const { auto, checkNow } = useUpdates.getState();
     if (auto) checkNow();

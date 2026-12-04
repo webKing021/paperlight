@@ -1,9 +1,10 @@
 import { getVersion } from "@tauri-apps/api/app";
 import clsx from "clsx";
-import { ArrowRight, ArrowUpRight, Clock3, FolderCheck, ShieldCheck } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Clock3, Download, FolderCheck, PackageCheck, ShieldCheck } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../lib/api";
 import { formatSize } from "../lib/format";
+import { IS_WINDOWS } from "../lib/platform";
 import { useUpdates, type UpdateStatus } from "../stores/updates";
 import { Mark } from "./Mark";
 
@@ -50,7 +51,10 @@ export function UpdateRing({
   );
 }
 
-/** "A new version is ready": what's new, then the download and install progress. */
+/**
+ * "A new version is ready": what's new, then the download and install progress.
+ * On Linux it only announces the version and leads to the downloads (see stores/updates.ts).
+ */
 export function UpdateDialog() {
   const open = useUpdates((s) => s.dialogOpen);
   const status = useUpdates((s) => s.status);
@@ -96,7 +100,13 @@ export function UpdateDialog() {
             </UpdateRing>
             <div className="min-w-0">
               <h2 id="update-title" className="font-display text-[20px] font-semibold tracking-[-0.015em] text-ink">
-                {installing ? "Installing the update" : busy ? "Downloading the update" : "A new Paperlight is ready"}
+                {installing
+                  ? "Installing the update"
+                  : busy
+                    ? "Downloading the update"
+                    : IS_WINDOWS
+                      ? "A new Paperlight is ready"
+                      : "A new Paperlight is out"}
               </h2>
               <div className="mt-1.5 flex items-center gap-2 text-[12.5px]">
                 {current && (
@@ -117,9 +127,19 @@ export function UpdateDialog() {
           {status.notes.trim() && <ReleaseNotes text={status.notes} />}
 
           <ul className="mt-6 grid grid-cols-3 gap-3 text-[12px] leading-snug text-graphite">
-            <Assurance icon={Clock3}>Installs in a few seconds</Assurance>
-            <Assurance icon={FolderCheck}>Keeps your index, tags and settings</Assurance>
-            <Assurance icon={ShieldCheck}>Signed and verified before install</Assurance>
+            {IS_WINDOWS ? (
+              <>
+                <Assurance icon={Clock3}>Installs in a few seconds</Assurance>
+                <Assurance icon={FolderCheck}>Keeps your index, tags and settings</Assurance>
+                <Assurance icon={ShieldCheck}>Signed and verified before install</Assurance>
+              </>
+            ) : (
+              <>
+                <Assurance icon={Download}>Download the package for your system</Assurance>
+                <Assurance icon={PackageCheck}>Install it over this version</Assurance>
+                <Assurance icon={FolderCheck}>Keeps your index, tags and settings</Assurance>
+              </>
+            )}
           </ul>
         </div>
 
@@ -164,14 +184,17 @@ export function UpdateDialog() {
             </div>
           ) : (
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => api.openWebsite("releases").catch(() => {})}
-                className={`${BUTTON} -ml-2.5 px-2.5 text-graphite hover:bg-hover hover:text-ink`}
-              >
-                Release notes
-                <ArrowUpRight className="size-3.5" strokeWidth={2} />
-              </button>
+              {/* On Linux the main button already opens that page. */}
+              {IS_WINDOWS && (
+                <button
+                  type="button"
+                  onClick={() => api.openWebsite("releases").catch(() => {})}
+                  className={`${BUTTON} -ml-2.5 px-2.5 text-graphite hover:bg-hover hover:text-ink`}
+                >
+                  Release notes
+                  <ArrowUpRight className="size-3.5" strokeWidth={2} />
+                </button>
+              )}
               <span className="flex-1" />
               <button
                 type="button"
@@ -186,7 +209,14 @@ export function UpdateDialog() {
                 onClick={install}
                 className={`${BUTTON} bg-lamp font-semibold text-[#1b1b1e] shadow-[inset_0_-1px_0_rgb(0_0_0/0.12)] outline-offset-2 focus-visible:outline-2 focus-visible:outline-lamp/50 hover:brightness-105 active:brightness-95`}
               >
-                Update now
+                {IS_WINDOWS ? (
+                  "Update now"
+                ) : (
+                  <>
+                    Get the update
+                    <ArrowUpRight className="size-3.5" strokeWidth={2.2} />
+                  </>
+                )}
               </button>
             </div>
           )}

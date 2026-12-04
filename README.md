@@ -121,11 +121,11 @@ packages for x86-64, built on Ubuntu 22.04:
 - **Anything else:** make the `.AppImage` executable (`chmod +x`) and run it. It is much
   larger than the packages because it carries its own web engine.
 
-It is a beta. On Linux, Paperlight doesn't update itself yet (install the newer package over
-the old one; your index, favourites and tags are kept), the quick-search shortcut needs an X11
-session, the tray icon needs a desktop that shows app indicators, and Copy file isn't
-available (drag the document out instead). Reports from real desktops are very welcome in
-[Issues](https://github.com/webKing021/paperlight/issues).
+It is a beta. On Linux, Paperlight tells you when a new version is out but doesn't install it
+by itself yet (install the newer package over the old one; your index, favourites and tags
+are kept), the quick-search shortcut needs an X11 session, the tray icon needs a desktop that
+shows app indicators, and Copy file isn't available (drag the document out instead). Reports
+from real desktops are very welcome in [Issues](https://github.com/webKing021/paperlight/issues).
 
 You only download the installer once. Updating is optional: when a new version with new
 features comes out, Paperlight tells you and installs it from inside the app (**Update now**),
