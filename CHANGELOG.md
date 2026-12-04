@@ -3,7 +3,14 @@
 All notable changes to Paperlight are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.2.4] - 2026-12-04
+
+### Added
+- **Linux tells you when a new version is out.** Paperlight on Linux now looks for new
+  versions the same quiet way as on Windows and shows what is new, with a button to the
+  downloads. It does not install the update by itself yet: install the newer package over the
+  old one, and your index, favourites and tags are kept. The check can be turned off in
+  Settings.
 
 ### Security
 - Updated the libraries Paperlight is built on to versions without known security issues:

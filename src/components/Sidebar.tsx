@@ -17,6 +17,7 @@ import {
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, TAG_COLORS, type Tag } from "../lib/api";
 import { enabledKinds, FILE_KINDS } from "../lib/fileKinds";
+import { IS_WINDOWS } from "../lib/platform";
 import { useIndex } from "../stores";
 import { sameView, useUi, type View } from "../stores/ui";
 import { useUpdates } from "../stores/updates";
@@ -269,7 +270,7 @@ function UpdateEntry({ collapsed }: { collapsed: boolean }) {
             "Downloading update",
             progress === null ? "Starting…" : `${Math.round(progress * 100)}% · Paperlight ${status.version}`,
           ]
-        : ["Update available", `Paperlight ${status.version} is ready`];
+        : ["Update available", `Paperlight ${status.version} is ${IS_WINDOWS ? "ready" : "out"}`];
 
   return (
     <button
