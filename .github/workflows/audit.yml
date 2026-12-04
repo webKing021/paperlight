@@ -1,0 +1,33 @@
+name: Audit
+
+# Checks every Rust crate in Cargo.lock against the RustSec advisory database.
+# GitHub's Dependabot alerts only show advisories that are also in GitHub's own database; in
+# December 2026 that was one of eight crates with a known issue. This run fails when a crate
+# has a known vulnerability, and GitHub then sends an email. The fix is to update that crate.
+# Notes about unmaintained crates are printed as warnings and do not fail the run.
+on:
+  schedule:
+    - cron: "17 5 * * 1" # every Monday, 05:17 UTC
+  push:
+    branches: [main, dev]
+    paths: ["src-tauri/Cargo.lock", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["src-tauri/Cargo.lock", ".github/workflows/audit.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Check the crates
+        run: cargo audit --file src-tauri/Cargo.lock
