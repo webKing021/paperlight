@@ -3,6 +3,25 @@
 All notable changes to Paperlight are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.4] - 2026-12-04
+
+### Added
+- **Linux tells you when a new version is out.** Paperlight on Linux now looks for new
+  versions the same quiet way as on Windows and shows what is new, with a button to the
+  downloads. It does not install the update by itself yet: install the newer package over the
+  old one, and your index, favourites and tags are kept. The check can be turned off in
+  Settings.
+
+### Security
+- Updated the libraries Paperlight is built on to versions without known security issues:
+  the reader for Excel and OpenDocument spreadsheets (a damaged or specially made .xls,
+  .xlsb or .ods file could end Paperlight while its text was being read), the database
+  engine, and the secure connection used by the update check. Nothing changes in how
+  Paperlight looks or works.
+- Every week, and whenever a library changes, all libraries are now checked against the
+  RustSec list of known security issues. The release build no longer lets packages run
+  their own code while they are installed.
+
 ## [1.2.3] - 2026-11-15
 
 ### Fixed

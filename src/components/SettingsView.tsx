@@ -730,33 +730,12 @@ function About() {
   );
 }
 
-/** Paperlight updates itself from GitHub releases (see stores/updates.ts). */
+/**
+ * Paperlight looks for new versions on GitHub releases (see stores/updates.ts). On Windows it
+ * installs them itself; on Linux, where it can't yet, it says a version is out and leads to
+ * the downloads.
+ */
 function Updates() {
-  return IS_WINDOWS ? <InAppUpdates /> : <ManualUpdates />;
-}
-
-/** Where the in-app updater isn't available yet (Linux): say so and point at the downloads. */
-function ManualUpdates() {
-  const toast = useUi((s) => s.toast);
-  return (
-    <Row
-      icon={
-        <IconBox>
-          <Download className="size-4" strokeWidth={1.7} />
-        </IconBox>
-      }
-      title="Updates"
-      hint="On Linux, Paperlight doesn't update itself yet. New versions are on the releases page; installing one keeps your index, favourites and tags."
-    >
-      <Button onClick={() => api.openWebsite("releases").catch((e) => toast(String(e), "error"))}>
-        Releases
-        <ArrowUpRight className="size-3.5" strokeWidth={2} />
-      </Button>
-    </Row>
-  );
-}
-
-function InAppUpdates() {
   const status = useUpdates((s) => s.status);
   const checkedAt = useUpdates((s) => s.checkedAt);
   const auto = useUpdates((s) => s.auto);
@@ -774,7 +753,9 @@ function InAppUpdates() {
       hint = `You're up to date · checked ${formatRelative(checkedAt)}`;
       break;
     case "available":
-      hint = `Paperlight ${status.version} is ready to install. Your index, favourites and tags are kept.`;
+      hint = IS_WINDOWS
+        ? `Paperlight ${status.version} is ready to install. Your index, favourites and tags are kept.`
+        : `Paperlight ${status.version} is out. Download the new package and install it over this one; your index, favourites and tags are kept.`;
       break;
     case "downloading":
       hint = status.total
@@ -788,7 +769,11 @@ function InAppUpdates() {
       hint = status.message;
       break;
     default:
-      hint = checkedAt ? `Last checked ${formatRelative(checkedAt)}` : "New versions install from inside the app.";
+      hint = checkedAt
+        ? `Last checked ${formatRelative(checkedAt)}`
+        : IS_WINDOWS
+          ? "New versions install from inside the app."
+          : "Paperlight tells you when a new version is out. On Linux you install it yourself.";
   }
   const busy = status.state === "checking" || status.state === "downloading" || status.state === "installing";
 
@@ -807,11 +792,19 @@ function InAppUpdates() {
           <Button
             tone="primary"
             onClick={() => {
-              openDialog();
+              // On Linux, install() only opens the releases page.
+              if (IS_WINDOWS) openDialog();
               install();
             }}
           >
-            Update now
+            {IS_WINDOWS ? (
+              "Update now"
+            ) : (
+              <>
+                Get the update
+                <ArrowUpRight className="size-3.5" strokeWidth={2} />
+              </>
+            )}
           </Button>
         ) : (
           <Button onClick={() => checkNow(true)} disabled={busy}>
@@ -822,7 +815,11 @@ function InAppUpdates() {
       </Row>
       <Row
         title="Check for updates automatically"
-        hint="Paperlight works fully offline; this only looks for new versions. Nothing downloads until you choose Update now."
+        hint={
+          IS_WINDOWS
+            ? "Paperlight works fully offline; this only looks for new versions. Nothing downloads until you choose Update now."
+            : "Paperlight works fully offline; this only looks for new versions. Nothing is downloaded."
+        }
         className="pl-[62px]"
       >
         <Switch checked={auto} onChange={setAuto} label="Check for updates automatically" />

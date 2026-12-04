@@ -1,0 +1,19 @@
+version: 2
+
+# Security fixes for npm and Cargo packages are opened by Dependabot without any entry here
+# (the repository setting "Dependabot security updates" is on).
+# This file only adds the GitHub Actions used by the workflows. They are pinned to exact
+# commits, which never move, so without this they would silently grow old.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: monthly
+    # One pull request for all of them, and nothing younger than a week: a release that
+    # turns out to be bad is usually pulled within days.
+    groups:
+      actions:
+        patterns: ["*"]
+    cooldown:
+      default-days: 7
