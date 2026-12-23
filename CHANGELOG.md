@@ -3,6 +3,20 @@
 All notable changes to Paperlight are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- **Linux updates itself.** When a new version is out, **Update now** downloads and installs it
+  and reopens Paperlight, just like on Windows. The .deb and .rpm ask for your password, as every
+  package install does. This starts with the update after this one: 1.2.4 and older can only
+  tell you, so install this version by hand once.
+- **Copy file on Linux** (Ctrl+C or the right-click menu) puts the file itself on the clipboard,
+  ready to paste into a folder or an email.
+- The sidebar shows how many sets of duplicates were found, once you have opened Duplicates.
+
+### Security
+- Updated the library that reads JSON to a version without known security issues.
+
 ## [1.2.4] - 2026-12-04
 
 ### Added

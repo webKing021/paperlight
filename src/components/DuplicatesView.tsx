@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, events, type DupGroup, type DupProgress } from "../lib/api";
 import { formatSize } from "../lib/format";
 import { SEP } from "../lib/platform";
+import { useIndex } from "../stores";
 import { DocRow, PageHeader, SectionLabel } from "./DocRow";
 import { EmptyState } from "./FileList";
 
@@ -25,6 +26,7 @@ export default function DuplicatesView() {
       const found = await api.findDuplicates();
       cached = found;
       setGroups(found);
+      useIndex.setState({ duplicateSets: found.length }); // shown in the sidebar
     } catch (e) {
       setError(String(e));
     } finally {

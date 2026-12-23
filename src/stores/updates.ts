@@ -10,14 +10,14 @@ import { useUi } from "./ui";
  * Paperlight reads it a few seconds after each launch and at most twice a day after that (one
  * small request, no timers while idle) and downloads nothing until the user chooses "Update now".
  *
- * On Linux the same check only tells the user that a new version is out: there is no in-app
- * installer there yet, so "Get the update" opens the releases page and nothing is downloaded.
+ * On Linux an update replaces the package this copy came from: an AppImage swaps its own file,
+ * a .deb or .rpm goes through the system's installer, which asks for the password. A Linux copy
+ * built from source has no package to replace, so there "Get the update" opens the releases page.
  */
 
 /**
- * latest.json lists installers for Windows only. Every release carries the Linux packages
- * too (a release is published only once all of them are attached), so on Linux the Windows
- * entry is read for its version number and release notes. Its installer is never used there.
+ * For copies that can't install an update: the entry read for its version number and release
+ * notes only. Every release has it, and its installer is never used there.
  */
 const NOTICE_TARGET = "windows-x86_64";
 export type UpdateStatus =
@@ -38,6 +38,10 @@ interface UpdateState {
   setAuto: (on: boolean) => void;
   /** The "new version" dialog (opens by itself once each time Paperlight is started). */
   dialogOpen: boolean;
+  /** Updates install from inside the app (everywhere except Linux copies built from source). */
+  inApp: boolean;
+  /** Installing goes through the system's package installer, which asks for the password. */
+  asksPassword: boolean;
   openDialog: () => void;
   closeDialog: () => void;
   /** `manual` checks report "up to date" and errors; automatic ones stay quiet. */
@@ -89,6 +93,8 @@ export const useUpdates = create<UpdateState>((set, get) => ({
     if (auto) autoCheck();
   },
   dialogOpen: false,
+  inApp: IS_WINDOWS,
+  asksPassword: false,
   openDialog: () => {
     const { status } = get();
     if ("version" in status) {
@@ -112,7 +118,11 @@ export const useUpdates = create<UpdateState>((set, get) => ({
     // Background checks keep showing what is known (no flicker of the sidebar entry).
     if (manual) set({ status: { state: "checking" } });
     try {
-      const update = await check(IS_WINDOWS ? undefined : { target: NOTICE_TARGET });
+      if (!IS_WINDOWS) {
+        const { package: kind } = await api.shellInfo();
+        set({ inApp: kind !== null, asksPassword: kind === "deb" || kind === "rpm" });
+      }
+      const update = await check(get().inApp ? undefined : { target: NOTICE_TARGET });
       manual = manual || askedMeanwhile;
       await pending?.close().catch(() => {});
       pending = update;
@@ -135,8 +145,8 @@ export const useUpdates = create<UpdateState>((set, get) => ({
     }
   },
   install: async () => {
-    if (!IS_WINDOWS) {
-      // What was found is a version number, not something this system can install.
+    if (!get().inApp) {
+      // What was found is a version number, not something this copy can install.
       set({ dialogOpen: false });
       api.openWebsite("releases").catch((e) => useUi.getState().toast(String(e), "error"));
       return;
@@ -170,7 +180,7 @@ export const useUpdates = create<UpdateState>((set, get) => ({
           set({ status: { state: "installing", version, notes } });
         }
       });
-      // On Windows the installer closes Paperlight and reopens it; this covers the rest.
+      // On Windows the installer closes Paperlight and reopens it; on Linux this does.
       await relaunch();
     } catch (e) {
       // Keep the offer open so "Update now" can be tried again.
