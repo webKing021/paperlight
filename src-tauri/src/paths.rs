@@ -1,12 +1,22 @@
 //! Folder-path helpers shared by the index and the watcher.
 //!
 //! Paths are stored as the OS writes them (`D:\Work\a.pdf` on Windows, `/home/me/a.pdf`
-//! elsewhere) and compared case-insensitively everywhere, to match the index's `NOCASE` path
-//! column. (On a case-sensitive file system two files whose paths differ only in case
-//! therefore share one row; the second one found is not indexed separately.)
+//! elsewhere) and compared the way the OS does, in the index and in memory (see [`key`]).
 
 /// The platform's path separator.
 pub const SEP: char = std::path::MAIN_SEPARATOR;
+
+/// True where `a.pdf` and `A.pdf` in one folder are two files.
+pub const CASE_MATTERS: bool = cfg!(target_os = "linux");
+
+/// The form in which two spellings of the same path are equal.
+pub fn key(path: &str) -> String {
+    if CASE_MATTERS {
+        path.to_string()
+    } else {
+        path.to_lowercase()
+    }
+}
 
 /// The character that sorts right after [`SEP`] (`]` follows `\`, `0` follows `/`): the upper
 /// bound of "every path inside this folder" as an index range.
@@ -41,17 +51,17 @@ pub fn is_online(location: &str) -> bool {
     std::fs::read_dir(location).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-/// True when `child` is `parent` itself or lies somewhere below it (case-insensitive).
+/// True when `child` is `parent` itself or lies somewhere below it.
 pub fn is_within(child: &str, parent: &str) -> bool {
-    let c = child.to_lowercase();
+    let c = key(child);
     let c = c.trim_end_matches(SEP);
-    let p = parent.to_lowercase();
+    let p = key(parent);
     let p = p.trim_end_matches(SEP);
     c == p || (c.starts_with(p) && c[p.len()..].starts_with(SEP))
 }
 
 /// Bounds selecting every path strictly inside `dir`: `dir<SEP>` <= path < `dir<AFTER_SEP>`.
-/// With the path column's `NOCASE` collation this is an index range scan.
+/// Compared with the path column this is an index range scan.
 pub fn prefix_bounds(dir: &str) -> (String, String) {
     let dir = dir.trim_end_matches(SEP);
     (format!("{dir}{SEP}"), format!("{dir}{AFTER_SEP}"))
@@ -85,7 +95,7 @@ mod tests {
         assert_eq!(normalize_root("/home/me/"), "/home/me");
         assert_eq!(normalize_root(" /home/me/Docs "), "/home/me/Docs");
         assert!(is_within("/home/me/Docs", "/"));
-        assert!(is_within("/home/me/docs", "/home/Me"));
+        assert_eq!(is_within("/home/me/docs", "/home/Me"), !CASE_MATTERS);
         assert!(is_within("/home/me", "/home/me/"));
         assert!(!is_within("/home/meadow", "/home/me"));
         assert!(!is_within("/srv/docs", "/home"));

@@ -32,7 +32,9 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
     })?;
     conn.create_scalar_function("pl_unzip", 1, flags, |ctx| {
         let blob = ctx.get_raw(0).as_blob().map_err(user_err)?;
-        unzip(blob).map_err(user_err)
+        // Nobody but SQLite touches the blobs, so one that can't be unpacked means damage.
+        let corrupt = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+        unzip(blob).map_err(|_| Error::SqliteFailure(corrupt, None)) // a message would hide the code
     })?;
     // For searches; the schema doesn't use it.
     conn.create_scalar_function("pl_fold", 1, flags, |ctx| {

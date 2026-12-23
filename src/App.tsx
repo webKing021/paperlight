@@ -24,7 +24,7 @@ const PAGES = {
   overview: lazy(() => import("./components/DashboardView")),
   duplicates: lazy(() => import("./components/DuplicatesView")),
   storage: lazy(() => import("./components/StorageView")),
-  settings: lazy(() => import("./components/SettingsView")),
+  settings: lazy(() => import("./components/settings/SettingsView")),
 };
 
 const DAY = 86_400_000;

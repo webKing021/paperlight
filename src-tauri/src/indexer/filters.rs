@@ -7,7 +7,7 @@ use rusqlite::Connection;
 
 use crate::db::roots;
 use crate::error::AppResult;
-use crate::paths::SEP;
+use crate::paths::{self, SEP};
 
 /// Indexed extensions and the document kind each one maps to.
 pub const EXTENSIONS: &[(&str, &str)] = &[
@@ -213,15 +213,15 @@ impl Exclusions {
             };
             let p = match p.trim_end_matches(SEP) {
                 "" if p.starts_with(SEP) => continue, // the root itself can't be excluded
-                trimmed => trimmed.to_lowercase(),
+                trimmed => trimmed,
             };
             if p.is_empty() {
                 continue;
             }
             if p.contains(SEP) || (cfg!(windows) && p.contains(':')) {
-                ex.prefixes.push(p);
+                ex.prefixes.push(paths::key(p));
             } else {
-                ex.names.push(p);
+                ex.names.push(p.to_lowercase());
             }
         }
         ex
@@ -237,7 +237,7 @@ impl Exclusions {
     /// covers the location itself is ignored: a folder the user chose explicitly is always
     /// indexed, even if it lies inside an excluded one (say a location under `/var`).
     pub fn is_excluded_dir_in(&self, root: &str, path: &str, name: &str) -> bool {
-        let root = root.trim_end_matches(SEP).to_lowercase();
+        let root = paths::key(root.trim_end_matches(SEP));
         self.excluded_dir(Some(&root), path, name)
     }
 
@@ -249,7 +249,7 @@ impl Exclusions {
         if self.names.contains(&name) {
             return true;
         }
-        let path = path.to_lowercase();
+        let path = paths::key(path);
         self.prefixes
             .iter()
             .any(|prefix| covers(prefix, &path) && !root.is_some_and(|r| covers(prefix, r)))
@@ -281,7 +281,7 @@ impl Exclusions {
     }
 }
 
-/// True when the lower-case path rule `prefix` covers the lower-case `path`: the folder
+/// True when the path rule `prefix` covers `path` (both as [`paths::key`]s): the folder
 /// itself or anything inside it. A rule starting with `?` applies to any drive letter.
 fn covers(prefix: &str, path: &str) -> bool {
     let (path, prefix) = match prefix.strip_prefix('?') {
@@ -412,7 +412,9 @@ mod tests {
         assert!(!ex.is_excluded_dir("/home/me/Documents", "Documents"));
 
         let ex = Exclusions::new(&["/srv/Archive/Old/", "/"]);
-        assert!(ex.is_excluded_dir("/srv/archive/old/2019", "2019"));
+        assert!(ex.is_excluded_dir("/srv/Archive/Old/2019", "2019"));
+        let other_case = ex.is_excluded_dir("/srv/archive/old/2019", "2019");
+        assert_eq!(other_case, !paths::CASE_MATTERS);
         assert!(!ex.is_excluded_dir("/srv/Archive/Older", "Older"));
         assert!(!ex.is_excluded_dir("/home", "home")); // "/" alone excludes nothing
 

@@ -2,7 +2,9 @@
 
 use rusqlite::Connection;
 
+use super::roots;
 use crate::error::AppResult;
+use crate::paths::CASE_MATTERS;
 
 const MIGRATIONS: &[&str] = &[
     // v1 — roots, exclusions, files + trigram name/path index, settings
@@ -148,6 +150,9 @@ const MIGRATIONS: &[&str] = &[
         SELECT 'delete', id, pl_unzip(z) FROM doc_text WHERE id NOT IN (SELECT id FROM files);
     DELETE FROM doc_text WHERE id NOT IN (SELECT id FROM files);
 
+    -- Documents are read in a process of their own now, so nothing is noted about them any more.
+    DELETE FROM settings WHERE key = 'content_reading';
+
     -- Read again: other encodings than UTF-8 came out garbled before.
     UPDATE files SET content_status = 0 WHERE ext IN ('csv', 'txt', 'md', 'rtf');
     -- Read at last: only PDFs and spreadsheets have a size limit now.
@@ -168,6 +173,60 @@ const MIGRATIONS: &[&str] = &[
 
 /// Brings the schema up to date. Returns `true` if anything was migrated.
 pub fn migrate(conn: &mut Connection) -> AppResult<bool> {
+    let migrated = apply_migrations(conn)?;
+    Ok(CASE_MATTERS && compare_paths_exactly(conn)? || migrated)
+}
+
+/// The tables with a path that must be unique, which v1 compares without regard to case.
+const PATH_TABLES: [&str; 3] = ["roots", "exclusions", "files"];
+
+/// Where `a.pdf` and `A.pdf` are two files, the index has to tell them apart as well. SQLite
+/// can't change how a column compares, so each table is made again with the same rows, ids and
+/// all. Returns `false` if that was done before.
+fn compare_paths_exactly(conn: &mut Connection) -> AppResult<bool> {
+    const ANY_CASE: &str = " COLLATE NOCASE";
+    let definition = |conn: &Connection, table: &str| {
+        conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            [table],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    if !definition(conn, "files")?.contains(ANY_CASE) {
+        return Ok(false);
+    }
+    // Otherwise dropping the old tables would empty those that refer to them (the tags).
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let tx = conn.transaction()?;
+    for table in PATH_TABLES {
+        let new = definition(&tx, table)?
+            .replacen(table, &format!("{table}_new"), 1)
+            .replace(ANY_CASE, "");
+        // Dropped along with the table: its indexes and triggers.
+        let rest: Vec<String> = tx
+            .prepare(
+                "SELECT sql FROM sqlite_schema
+                 WHERE tbl_name = ?1 AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+            )?
+            .query_map([table], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        tx.execute_batch(&format!(
+            "{new};
+             INSERT INTO {table}_new SELECT * FROM {table};
+             DROP TABLE {table};
+             ALTER TABLE {table}_new RENAME TO {table};
+             {};",
+            rest.join(";\n")
+        ))?;
+    }
+    // Files that had to share a row until now are found by a scan.
+    roots::make_scan_due(&tx)?;
+    tx.commit()?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(true)
+}
+
+fn apply_migrations(conn: &mut Connection) -> AppResult<bool> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let pending = MIGRATIONS.len() as i64 > current;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
@@ -177,4 +236,56 @@ pub fn migrate(conn: &mut Connection) -> AppResult<bool> {
         tx.commit()?;
     }
     Ok(pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::text;
+
+    #[test]
+    fn telling_paths_apart_by_case_keeps_everything() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        text::register(&conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let file = |id: i64, path: &str| {
+            format!(
+                "INSERT INTO files (id, path, name, ext, kind, dir, root_id, size, first_seen_at,
+                                    last_seen_at, is_favourite)
+                 VALUES ({id}, '{path}', 'Tax.pdf', 'pdf', 'pdf', '/d', 1, 1, 0, 0, 1);"
+            )
+        };
+        conn.execute_batch(&format!(
+            "INSERT INTO roots (id, path, added_at) VALUES (1, '/d', 0);
+             INSERT INTO exclusions (pattern) VALUES ('/d/Old');
+             INSERT INTO tags (id, name, color, created_at) VALUES (3, 'Work', 'red', 0);
+             {}
+             INSERT INTO file_tags VALUES (7, 3);",
+            file(7, "/d/Tax.pdf")
+        ))
+        .unwrap();
+        conn.execute_batch(&file(8, "/d/tax.pdf")).unwrap_err();
+        let objects = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = objects(&conn);
+
+        assert!(compare_paths_exactly(&mut conn).unwrap());
+        assert!(!compare_paths_exactly(&mut conn).unwrap());
+        assert_eq!(objects(&conn), before);
+
+        conn.execute_batch(&file(8, "/d/tax.pdf")).unwrap();
+        conn.execute_batch(&file(9, "/d/tax.pdf")).unwrap_err();
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT tag_id FROM file_tags WHERE file_id = 7"), 3);
+        let found = "SELECT COUNT(*) FROM files_fts WHERE files_fts MATCH 'tax'";
+        assert_eq!(count(found), 2);
+        // Tables still refer to each other: a location takes its documents and their tags along.
+        conn.execute("DELETE FROM roots", []).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM files"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM file_tags"), 0);
+        assert_eq!(count(found), 0);
+    }
 }

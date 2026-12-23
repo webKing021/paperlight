@@ -115,6 +115,16 @@ pub fn get_setting(conn: &Connection, key: &str) -> AppResult<Option<String>> {
         .optional()?)
 }
 
+/// Makes the next launch scan again. What is new since the last scan stays new for that one.
+pub fn make_scan_due(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO settings (key, value)
+             SELECT 'scan_since', value FROM settings WHERE key = 'last_scan_at';
+         UPDATE settings SET value = '1' WHERE key = 'last_scan_at';",
+    )?;
+    Ok(())
+}
+
 pub fn remove_setting(conn: &Connection, key: &str) -> AppResult<()> {
     conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
     Ok(())

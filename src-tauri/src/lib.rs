@@ -24,12 +24,16 @@ fn start(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     };
     let db_path = data_dir.join("paperlight.db");
     let (db, damaged) = Db::open_or_replace(&db_path)?;
-    if let Some(aside) = damaged {
+    if let Some(damaged) = damaged {
+        let rescued = if damaged.all_rescued {
+            "Your favourites, tags and settings were kept."
+        } else {
+            "Whatever could still be read was kept, but some favourites and tags may be missing."
+        };
         shell::message(&format!(
-            "Paperlight's index was damaged, so a new one is started. Your documents are not \
-             affected, but favourites and tags have to be set again.\n\n\
-             The damaged index was kept as {}",
-            aside.display()
+            "Paperlight's index was damaged, so a new one was made. {rescued} Your documents are \
+             not affected.\n\nThe damaged index is now called {}",
+            damaged.moved_to.display()
         ));
     }
     indexer::seed_defaults(&db)?;
@@ -50,6 +54,13 @@ fn start(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().nth(1).as_deref() == Some(content::worker::ARGUMENT) {
+        // Started by Paperlight itself to read documents (see worker.rs).
+        if let Err(e) = content::worker::serve(content::extract::extract) {
+            eprintln!("paperlight: could not read documents: {e}");
+        }
+        return;
+    }
     let app = tauri::Builder::default()
         // Must be first: a second launch just brings the running Paperlight forward.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

@@ -1,6 +1,9 @@
 /** Which system Paperlight is running on, for the few places where wording or paths differ. */
 export const IS_WINDOWS = navigator.userAgent.includes("Windows");
 
+/** True where `a.pdf` and `A.pdf` in one folder are two files (see paths.rs). */
+export const CASE_MATTERS = navigator.userAgent.includes("Linux");
+
 /** The path separator of this system. */
 export const SEP = IS_WINDOWS ? "\\" : "/";
 
