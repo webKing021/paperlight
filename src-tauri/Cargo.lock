@@ -3089,6 +3089,7 @@ dependencies = [
  "calamine",
  "drag",
  "flate2",
+ "gtk",
  "jwalk",
  "notify",
  "pdf-extract",

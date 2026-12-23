@@ -72,8 +72,9 @@ Installed copies update themselves from GitHub Releases, so a release is just a 
 1. Bump the version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`,
    and move the *Unreleased* notes in `CHANGELOG.md` under `## [x.y.z] - date`.
 2. Merge into `main`, then tag and push: `git tag vx.y.z && git push origin vx.y.z`.
-3. The **Release** workflow builds the installer, signs it with the `TAURI_SIGNING_PRIVATE_KEY`
-   secret and drafts a release with the installer, its `.sig` and `latest.json`. The changelog
+3. The **Release** workflow builds the Windows installer and the Linux packages, signs them with
+   the `TAURI_SIGNING_PRIVATE_KEY` secret and drafts a release with them, their `.sig` files and
+   `latest.json`. The changelog
    section becomes the release notes shown in the app.
 4. Check the draft and press **Publish**. From then on every installed Paperlight offers the
    update on its next check.

@@ -1,10 +1,9 @@
 import { getVersion } from "@tauri-apps/api/app";
 import clsx from "clsx";
-import { ArrowRight, ArrowUpRight, Clock3, Download, FolderCheck, PackageCheck, ShieldCheck } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Clock3, Download, FolderCheck, KeyRound, PackageCheck, ShieldCheck } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../lib/api";
 import { formatSize } from "../lib/format";
-import { IS_WINDOWS } from "../lib/platform";
 import { useUpdates, type UpdateStatus } from "../stores/updates";
 import { Mark } from "./Mark";
 
@@ -53,13 +52,15 @@ export function UpdateRing({
 
 /**
  * "A new version is ready": what's new, then the download and install progress.
- * On Linux it only announces the version and leads to the downloads (see stores/updates.ts).
+ * A copy that can't update itself only gets the news and the way to the downloads (see stores/updates.ts).
  */
 export function UpdateDialog() {
   const open = useUpdates((s) => s.dialogOpen);
   const status = useUpdates((s) => s.status);
   const close = useUpdates((s) => s.closeDialog);
   const install = useUpdates((s) => s.install);
+  const inApp = useUpdates((s) => s.inApp);
+  const asksPassword = useUpdates((s) => s.asksPassword);
   const [current, setCurrent] = useState("");
   const primary = useRef<HTMLButtonElement>(null);
 
@@ -104,7 +105,7 @@ export function UpdateDialog() {
                   ? "Installing the update"
                   : busy
                     ? "Downloading the update"
-                    : IS_WINDOWS
+                    : inApp
                       ? "A new Paperlight is ready"
                       : "A new Paperlight is out"}
               </h2>
@@ -127,9 +128,13 @@ export function UpdateDialog() {
           {status.notes.trim() && <ReleaseNotes text={status.notes} />}
 
           <ul className="mt-6 grid grid-cols-3 gap-3 text-[12px] leading-snug text-graphite">
-            {IS_WINDOWS ? (
+            {inApp ? (
               <>
-                <Assurance icon={Clock3}>Installs in a few seconds</Assurance>
+                {asksPassword ? (
+                  <Assurance icon={KeyRound}>Your system asks for your password</Assurance>
+                ) : (
+                  <Assurance icon={Clock3}>Installs in a few seconds</Assurance>
+                )}
                 <Assurance icon={FolderCheck}>Keeps your index, tags and settings</Assurance>
                 <Assurance icon={ShieldCheck}>Signed and verified before install</Assurance>
               </>
@@ -150,7 +155,9 @@ export function UpdateDialog() {
                 <div className="flex items-baseline justify-between gap-3 text-[12.5px]">
                   <span className="font-medium text-ink">
                     {installing
-                      ? "Paperlight will close and reopen by itself"
+                      ? asksPassword
+                        ? "Enter your password when asked; Paperlight then reopens by itself"
+                        : "Paperlight will close and reopen by itself"
                       : progress === null
                         ? "Starting download…"
                         : `${Math.round(progress * 100)}%`}
@@ -184,8 +191,8 @@ export function UpdateDialog() {
             </div>
           ) : (
             <div className="flex items-center gap-2">
-              {/* On Linux the main button already opens that page. */}
-              {IS_WINDOWS && (
+              {/* Without in-app updates the main button already opens that page. */}
+              {inApp && (
                 <button
                   type="button"
                   onClick={() => api.openWebsite("releases").catch(() => {})}
@@ -209,7 +216,7 @@ export function UpdateDialog() {
                 onClick={install}
                 className={`${BUTTON} bg-lamp font-semibold text-[#1b1b1e] shadow-[inset_0_-1px_0_rgb(0_0_0/0.12)] outline-offset-2 focus-visible:outline-2 focus-visible:outline-lamp/50 hover:brightness-105 active:brightness-95`}
               >
-                {IS_WINDOWS ? (
+                {inApp ? (
                   "Update now"
                 ) : (
                   <>
