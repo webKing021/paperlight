@@ -22,12 +22,13 @@ use crate::state::{lock, AppState};
 use extract::Extracted;
 use worker::Reader;
 
-// content_status: 0 = waiting, 1 = read, 2 = skipped, 3 = failed, 4 = could not be opened
+// content_status: 0 = waiting, 1 = read, 2 = skipped, 3 = failed, 4 = could not be read this time
 const DONE: i64 = 1;
 const SKIPPED: i64 = 2;
 const FAILED: i64 = 3;
-/// Nothing wrong with the document itself: its drive is unplugged, another program has it
-/// locked, or it is only in the cloud. Tried again after the next scan that finds it.
+/// Perhaps nothing wrong with the document itself: its drive is unplugged, another program has it
+/// locked, it is only in the cloud, or it took too long. Tried again after the next scan that
+/// finds it.
 const UNREACHABLE: i64 = 4;
 
 const TIMEOUT: Duration = Duration::from_secs(20);

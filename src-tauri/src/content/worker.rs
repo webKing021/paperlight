@@ -11,7 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -102,16 +102,14 @@ impl Reader {
                 Some(process) => process,
                 None => Process::start((self.command)()?, self.timeout)?,
             };
-            let asked = SystemTime::now();
             match process.ask(path, ext, self.timeout) {
                 Ok(answer) => {
                     self.process = Some(process);
                     return Ok(answer);
                 }
-                // The computer slept meanwhile: that is not the document's fault either.
-                Err(RecvTimeoutError::Timeout)
-                    if asked.elapsed().is_ok_and(|t| t > self.timeout * 2) => {}
-                Err(RecvTimeoutError::Timeout) => return Ok(Err("took too long".into())),
+                // Stuck, or the computer slept or had no time for it. Nobody can tell which, so
+                // it is tried again another time.
+                Err(RecvTimeoutError::Timeout) => return Ok(Ok(Extracted::Unreachable)),
                 Err(RecvTimeoutError::Disconnected) => {}
             }
         }
@@ -280,7 +278,8 @@ mod tests {
 
         // Stuck: given up on in time, and the process is gone.
         let started = Instant::now();
-        assert!(reader.read("a", "hang").unwrap().is_err());
+        let stuck = reader.read("a", "hang").unwrap();
+        assert!(matches!(stuck, Ok(Extracted::Unreachable)));
         assert!(started.elapsed() < Duration::from_secs(20));
         assert!(reader.process.is_none());
         assert_eq!(text(reader.read("c", "pdf")), "c");
