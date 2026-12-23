@@ -279,6 +279,10 @@ pub struct ShellInfo {
     /// The global quick-search hotkey, if one could be registered.
     pub hotkey: Option<String>,
     pub autostart: bool,
+    /// The kind of package this copy came from ("appimage", "deb", "rpm", "nsis"), written into
+    /// the program when it was packaged. None for a copy built from source, which has no
+    /// package an update could replace.
+    pub package: Option<String>,
 }
 
 /// Chooses the quick-search hotkey (`None` goes back to the built-in defaults). Returns the
@@ -293,6 +297,7 @@ pub fn shell_info(app: AppHandle) -> ShellInfo {
     ShellInfo {
         hotkey: shell::hotkey(&app),
         autostart: shell::autostart_enabled(&app),
+        package: tauri::utils::platform::bundle_type().map(|kind| kind.to_string()),
     }
 }
 

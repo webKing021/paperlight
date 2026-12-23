@@ -20,6 +20,8 @@ interface IndexState {
   /** Bumped whenever the index content changes so file lists reload. */
   revision: number;
   tags: Tag[];
+  /** Sets found by the last look at Duplicates; null until that view has been opened. */
+  duplicateSets: number | null;
   shell: ShellInfo | null;
   refresh: () => Promise<void>;
   refreshTags: () => Promise<void>;
@@ -38,6 +40,7 @@ export const useIndex = create<IndexState>((set, get) => ({
   error: null,
   revision: 0,
   tags: [],
+  duplicateSets: null,
   shell: null,
 
   refreshTags: async () => {

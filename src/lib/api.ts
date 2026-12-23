@@ -134,6 +134,8 @@ export interface ShellInfo {
   /** Global quick-search hotkey, e.g. "Alt+Space"; null if none could be registered. */
   hotkey: string | null;
   autostart: boolean;
+  /** The package this copy was installed from ("appimage", "deb", "rpm", "nsis"); null if built from source. */
+  package: string | null;
 }
 
 export interface RootInfo extends Root {

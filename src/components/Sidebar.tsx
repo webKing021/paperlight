@@ -17,7 +17,6 @@ import {
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, TAG_COLORS, type Tag } from "../lib/api";
 import { enabledKinds, FILE_KINDS } from "../lib/fileKinds";
-import { IS_WINDOWS } from "../lib/platform";
 import { useIndex } from "../stores";
 import { sameView, useUi, type View } from "../stores/ui";
 import { useUpdates } from "../stores/updates";
@@ -34,7 +33,7 @@ interface NavItem {
   label: string;
   icon: LucideIcon;
   view: View;
-  count?: (s: { total: number; favourites: number; opened: number }) => number;
+  count?: (s: { total: number; favourites: number; opened: number; duplicateSets: number }) => number;
 }
 
 const LIBRARY: NavItem[] = [
@@ -46,7 +45,7 @@ const LIBRARY: NavItem[] = [
 ];
 
 const INSIGHTS: NavItem[] = [
-  { label: "Duplicates", icon: Layers2, view: { type: "duplicates" } },
+  { label: "Duplicates", icon: Layers2, view: { type: "duplicates" }, count: (s) => s.duplicateSets },
   { label: "Storage", icon: ChartPie, view: { type: "storage" } },
 ];
 
@@ -110,6 +109,8 @@ export function Sidebar() {
   const setView = useUi((s) => s.setView);
   const stats = useIndex((s) => s.overview?.stats);
   const tags = useIndex((s) => s.tags);
+  // Never counted just for this: it appears once the Duplicates view has done its check.
+  const duplicateSets = useIndex((s) => s.duplicateSets) ?? 0;
   const disabledFormats = useIndex((s) => s.overview?.disabledFormats);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
@@ -121,7 +122,7 @@ export function Sidebar() {
       key={label}
       active={sameView(view, target)}
       onClick={() => setView(target)}
-      count={stats && count ? count(stats) : undefined}
+      count={stats && count ? count({ ...stats, duplicateSets }) : undefined}
       title={open ? undefined : label}
     >
       <Icon className={ICON} strokeWidth={1.7} />
@@ -259,6 +260,7 @@ export function Sidebar() {
 function UpdateEntry({ collapsed }: { collapsed: boolean }) {
   const status = useUpdates((s) => s.status);
   const openDialog = useUpdates((s) => s.openDialog);
+  const inApp = useUpdates((s) => s.inApp);
   if (!("version" in status)) return null;
 
   const progress = updateProgress(status);
@@ -270,7 +272,7 @@ function UpdateEntry({ collapsed }: { collapsed: boolean }) {
             "Downloading update",
             progress === null ? "Starting…" : `${Math.round(progress * 100)}% · Paperlight ${status.version}`,
           ]
-        : ["Update available", `Paperlight ${status.version} is ${IS_WINDOWS ? "ready" : "out"}`];
+        : ["Update available", `Paperlight ${status.version} is ${inApp ? "ready" : "out"}`];
 
   return (
     <button

@@ -1,8 +1,8 @@
 name: Release
 
 # Pushing a version tag (v1.1.0) builds the signed Windows installer and drafts a GitHub release
-# with it, its signature and latest.json, then adds the Linux packages (.deb, .rpm, AppImage)
-# to the same draft. Installed copies of Paperlight see the update only after the draft is
+# with it, its signature and latest.json, then adds the signed Linux packages (.deb, .rpm,
+# AppImage) to the same draft and to latest.json. Installed copies of Paperlight see the update only after the draft is
 # published.
 on:
   push:
@@ -19,6 +19,8 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    outputs:
+      notes: ${{ steps.notes.outputs.body }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -84,8 +86,9 @@ jobs:
           releaseDraft: true
           prerelease: false
 
-  # Linux packages, added to the draft the Windows job created. They are not part of the
-  # in-app updater (see tauri.linux.conf.json), so latest.json is left alone.
+  # Linux packages, added to the draft the Windows job created. This job rewrites latest.json
+  # with the Windows entries plus its own, so it needs the same release notes: they are the
+  # "what's new" text every installed copy shows.
   linux:
     needs: release
     # The oldest supported Ubuntu, so the packages run on older distributions too.
@@ -116,9 +119,13 @@ jobs:
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Paperlight ${{ github.ref_name }}
+          releaseBody: ${{ needs.release.outputs.notes }}
           releaseDraft: true
           prerelease: false
-          includeUpdaterJson: false
+          # tauri.linux.conf.json leaves signing off, so that anyone can build without the key.
+          args: --config '{"bundle":{"createUpdaterArtifacts":true}}'

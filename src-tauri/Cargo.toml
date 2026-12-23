@@ -52,5 +52,9 @@ strip = true
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory"] }
 
+# The same GTK the window already uses; only for putting a file on the clipboard.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
 [dev-dependencies]
 tempfile = "3.27.0"

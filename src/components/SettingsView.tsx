@@ -639,6 +639,7 @@ function IndexSection({ info, change }: { info: SettingsInfo; change: Change }) 
                 onClick={() => {
                   setConfirmReset(false);
                   change(() => api.resetIndex());
+                  useIndex.setState({ duplicateSets: null });
                 }}
               >
                 Reset index
@@ -731,9 +732,8 @@ function About() {
 }
 
 /**
- * Paperlight looks for new versions on GitHub releases (see stores/updates.ts). On Windows it
- * installs them itself; on Linux, where it can't yet, it says a version is out and leads to
- * the downloads.
+ * Paperlight looks for new versions on GitHub releases and installs them itself. Only a Linux
+ * copy built from source can't, and is led to the downloads instead (see stores/updates.ts).
  */
 function Updates() {
   const status = useUpdates((s) => s.status);
@@ -743,6 +743,7 @@ function Updates() {
   const checkNow = useUpdates((s) => s.checkNow);
   const install = useUpdates((s) => s.install);
   const openDialog = useUpdates((s) => s.openDialog);
+  const inApp = useUpdates((s) => s.inApp);
 
   let hint: string;
   switch (status.state) {
@@ -753,7 +754,7 @@ function Updates() {
       hint = `You're up to date · checked ${formatRelative(checkedAt)}`;
       break;
     case "available":
-      hint = IS_WINDOWS
+      hint = inApp
         ? `Paperlight ${status.version} is ready to install. Your index, favourites and tags are kept.`
         : `Paperlight ${status.version} is out. Download the new package and install it over this one; your index, favourites and tags are kept.`;
       break;
@@ -771,9 +772,7 @@ function Updates() {
     default:
       hint = checkedAt
         ? `Last checked ${formatRelative(checkedAt)}`
-        : IS_WINDOWS
-          ? "New versions install from inside the app."
-          : "Paperlight tells you when a new version is out. On Linux you install it yourself.";
+        : "New versions install from inside the app.";
   }
   const busy = status.state === "checking" || status.state === "downloading" || status.state === "installing";
 
@@ -792,12 +791,12 @@ function Updates() {
           <Button
             tone="primary"
             onClick={() => {
-              // On Linux, install() only opens the releases page.
-              if (IS_WINDOWS) openDialog();
+              // Otherwise install() only opens the releases page.
+              if (inApp) openDialog();
               install();
             }}
           >
-            {IS_WINDOWS ? (
+            {inApp ? (
               "Update now"
             ) : (
               <>
@@ -815,11 +814,7 @@ function Updates() {
       </Row>
       <Row
         title="Check for updates automatically"
-        hint={
-          IS_WINDOWS
-            ? "Paperlight works fully offline; this only looks for new versions. Nothing downloads until you choose Update now."
-            : "Paperlight works fully offline; this only looks for new versions. Nothing is downloaded."
-        }
+        hint="Paperlight works fully offline; this only looks for new versions. Nothing downloads until you choose Update now."
         className="pl-[62px]"
       >
         <Switch checked={auto} onChange={setAuto} label="Check for updates automatically" />
