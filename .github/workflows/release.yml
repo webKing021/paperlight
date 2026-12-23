@@ -76,8 +76,11 @@ jobs:
           Add-Content $env:GITHUB_OUTPUT (($notes -join "`n").Trim())
           Add-Content $env:GITHUB_OUTPUT "PAPERLIGHT_NOTES"
 
-      - name: Rust tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Tests
+        shell: bash
+        run: |
+          npm test
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Build, sign and draft the release
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
@@ -125,8 +128,11 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --ignore-scripts
 
-      - name: Rust tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Tests
+        shell: bash
+        run: |
+          npm test
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Build the packages and add them to the draft
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0

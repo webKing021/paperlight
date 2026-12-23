@@ -90,11 +90,6 @@ fn reading_note(conn: &Connection) -> AppResult<Option<(i64, u32)>> {
     }))
 }
 
-fn clear_reading_note(conn: &Connection) -> AppResult<()> {
-    conn.execute("DELETE FROM settings WHERE key = ?1", [READING_KEY])?;
-    Ok(())
-}
-
 /// Run once when the reader starts: marks a document that keeps ending Paperlight as failed.
 fn give_up_on_crasher(db: &Db) -> AppResult<()> {
     let conn = db.writer();
@@ -104,7 +99,7 @@ fn give_up_on_crasher(db: &Db) -> AppResult<()> {
                 "UPDATE files SET content_status = ?2 WHERE id = ?1 AND content_status = 0",
                 params![id, FAILED],
             )?;
-            clear_reading_note(&conn)?;
+            roots::remove_setting(&conn, READING_KEY)?;
         }
     }
     Ok(())
@@ -236,7 +231,7 @@ fn store(db: &Db, job: &Job, status: i64, text: Option<&str>) -> AppResult<()> {
         crate::db::text::set(&tx, job.id, text)?;
     }
     // The read finished (well or badly), so it is no longer "the one being read".
-    clear_reading_note(&tx)?;
+    roots::remove_setting(&tx, READING_KEY)?;
     tx.commit()?;
     Ok(())
 }

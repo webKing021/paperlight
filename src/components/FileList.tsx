@@ -730,11 +730,15 @@ function snippet(text: string): ReactNode {
   });
 }
 
-/** Wraps case-insensitive occurrences of `terms` in <mark>. */
+/** Lower case without accents, letter by letter, so that positions stay the same. */
+const fold = (s: string) =>
+  s.toLowerCase().replace(/[\u00c0-\u024f\u1e00-\u1eff]/g, (c) => c.normalize("NFD")[0]);
+
+/** Wraps occurrences of `terms` in <mark>, whatever their case and accents. */
 function mark(text: string, terms?: string[]): ReactNode {
-  const needles = terms?.filter((t) => t.length > 0);
+  const needles = terms?.map(fold).filter((t) => t.length > 0);
   if (!needles?.length) return text;
-  const lower = text.toLowerCase();
+  const lower = fold(text);
   const hits: [number, number][] = [];
   for (const t of needles) {
     let from = 0;

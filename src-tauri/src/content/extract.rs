@@ -4,12 +4,13 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
-use calamine::{open_workbook_auto_from_rs, Reader as _};
+use calamine::{open_workbook_auto_from_rs, Data, Reader as _, Sheets};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-/// Files larger than this are not opened at all.
-pub const MAX_FILE_BYTES: u64 = 40 * 1024 * 1024;
+/// PDFs and spreadsheets larger than this are not read: their readers need the whole file in
+/// memory. The others read just the parts with text, however many pictures come with them.
+const MAX_WHOLE_FILE_BYTES: u64 = 40 * 1024 * 1024;
 /// At most this many characters of text are kept per document.
 pub const MAX_TEXT_CHARS: usize = 200_000;
 
@@ -54,7 +55,8 @@ pub fn extract(path: &Path, ext: &str) -> Result<Extracted, String> {
     let Ok(metadata) = std::fs::metadata(path) else {
         return Ok(Extracted::Unreachable);
     };
-    if metadata.len() > MAX_FILE_BYTES {
+    let whole = matches!(ext, "pdf" | "xlsx" | "xlsm" | "xlsb" | "xls" | "ods");
+    if whole && metadata.len() > MAX_WHOLE_FILE_BYTES {
         return Ok(Extracted::Unsupported);
     }
     if is_cloud_only(&metadata) || File::open(path).is_err() {
@@ -257,23 +259,41 @@ fn spreadsheet(path: &Path, text: &mut Collector) -> Result<(), String> {
         }
         text.push(&name);
         text.space();
-        let Ok(range) = book.worksheet_range(&name) else {
-            continue;
-        };
-        for row in range.rows() {
-            for cell in row {
-                let value = cell.to_string();
-                if !value.is_empty() {
-                    text.push(&value);
-                    text.space();
+        // The common formats are read cell by cell. A whole sheet at once would take memory for
+        // every empty cell up to the last one, and that may be a stray one far away.
+        macro_rules! cell_by_cell {
+            ($book:expr) => {
+                if let Ok(mut cells) = $book.worksheet_cells_reader(&name) {
+                    while let (false, Ok(Some(cell))) = (text.full(), cells.next_cell()) {
+                        push_cell(&Data::from(cell.get_value().clone()), text);
+                    }
                 }
-            }
-            if text.full() {
-                break;
+            };
+        }
+        match &mut book {
+            Sheets::Xlsx(book) => cell_by_cell!(book),
+            Sheets::Xlsb(book) => cell_by_cell!(book),
+            _ => {
+                if let Ok(range) = book.worksheet_range(&name) {
+                    for cell in range.rows().flatten() {
+                        if text.full() {
+                            break;
+                        }
+                        push_cell(cell, text);
+                    }
+                }
             }
         }
     }
     Ok(())
+}
+
+fn push_cell(cell: &Data, text: &mut Collector) {
+    let value = cell.to_string();
+    if !value.is_empty() {
+        text.push(&value);
+        text.space();
+    }
 }
 
 fn plain(path: &Path, text: &mut Collector) -> Result<(), String> {
@@ -565,6 +585,60 @@ mod tests {
         assert_eq!(decode(b"at the Caf\xE9"), "at the Café");
         // One damaged byte, and a last character cut in two.
         assert_eq!(decode(b"\xC3\xA9t\xC3\xA9 \xA0\xC3\xA0 \xC3"), "été à ");
+    }
+
+    #[test]
+    fn a_stray_cell_far_away_costs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.xlsx");
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        write_zip(
+            &p,
+            &[
+                (
+                    "_rels/.rels",
+                    &format!(
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "xl/workbook.xml",
+                    &format!(
+                        r#"<workbook xmlns="{main}" xmlns:r="{rel}"><sheets><sheet name="Budget" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+                    ),
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    &format!(
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    &format!(
+                        r#"<worksheet xmlns="{main}"><sheetData><row r="1"><c r="A1"><v>42.5</v></c></row><row r="1048576"><c r="XFD1048576" t="inlineStr"><is><t>stray</t></is></c></row></sheetData></worksheet>"#
+                    ),
+                ),
+            ],
+        );
+        assert_eq!(text_of(&p, "xlsx"), "Budget 42.5 stray");
+    }
+
+    #[test]
+    fn pictures_do_not_keep_a_presentation_from_being_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.pptx");
+        let mut zip = zip::ZipWriter::new(File::create(&p).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("ppt/media/image1.png", stored).unwrap();
+        let picture = vec![0; MAX_WHOLE_FILE_BYTES as usize + 1];
+        zip.write_all(&picture).unwrap();
+        zip.start_file("ppt/slides/slide1.xml", stored).unwrap();
+        zip.write_all(b"<p><t>Roadmap</t></p>").unwrap();
+        zip.finish().unwrap();
+        assert_eq!(text_of(&p, "pptx"), "Roadmap");
     }
 
     #[test]

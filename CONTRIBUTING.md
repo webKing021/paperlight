@@ -54,6 +54,7 @@ src-tauri/src/
 
    ```bash
    npm run build                                   # type-check + bundle
+   npm test                                        # interface tests
    cd src-tauri
    cargo fmt --check
    cargo clippy --all-targets -- -D warnings

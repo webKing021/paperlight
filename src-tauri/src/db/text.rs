@@ -15,6 +15,7 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, Error};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::error::AppResult;
 
@@ -33,7 +34,25 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
         let blob = ctx.get_raw(0).as_blob().map_err(user_err)?;
         unzip(blob).map_err(user_err)
     })?;
+    // For searches; the schema doesn't use it.
+    conn.create_scalar_function("pl_fold", 1, flags, |ctx| {
+        ctx.get_raw(0).as_str().map(fold).map_err(user_err)
+    })?;
     Ok(())
+}
+
+/// Lower case without accents, so that "resume" and "Résumé" are the same word. Only the marks
+/// used with European letters are dropped: vowel signs of other scripts are not decoration.
+pub fn fold(s: &str) -> String {
+    let lower = s.to_lowercase();
+    if lower.is_ascii() {
+        return lower;
+    }
+    lower
+        .nfd()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .nfc()
+        .collect()
 }
 
 fn user_err(e: impl std::error::Error + Send + Sync + 'static) -> Error {

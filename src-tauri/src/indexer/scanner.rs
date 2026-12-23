@@ -15,12 +15,14 @@ use serde::Serialize;
 
 use super::filters::{is_ignored_file, Exclusions, Formats};
 use super::priority;
-use crate::db::files::{self, FileRecord, Known};
+use crate::db::files::{self, Alike, FileRecord, Known};
 use crate::db::roots::{self, Root};
 use crate::db::{now_ms, Db};
 use crate::error::AppResult;
 
 const BATCH_SIZE: usize = 1_000;
+/// Setting with the start of the first scan since the last complete one.
+const SINCE_KEY: &str = "scan_since";
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
 
 /// `Foreground` is a scan the user asked for (full speed); `Background` is automatic and runs
@@ -71,7 +73,8 @@ impl Drop for BackgroundGuard {
     }
 }
 
-/// Syncs all enabled roots. Files not found again are removed, but only where the scan could
+/// Syncs all enabled roots. Files not found again are followed to where they were moved while
+/// nobody was watching, or else removed, but only where the scan could
 /// really look: a cancelled scan, an unplugged drive or an unreadable folder never loses data.
 pub fn scan(
     db: &Db,
@@ -97,6 +100,19 @@ pub fn scan(
     let exclusions = Arc::new(Exclusions::new(&patterns));
     let pool = priority::walker_pool(background)?;
     let mut summary = ScanSummary::default();
+    // Kept until a scan completes: what a stopped one found is still news to the next.
+    let since = {
+        let conn = db.writer();
+        match roots::get_setting(&conn, SINCE_KEY)?.and_then(|v| v.parse().ok()) {
+            Some(since) => since,
+            None => {
+                let now = now_ms();
+                roots::set_setting(&conn, SINCE_KEY, &now.to_string())?;
+                now
+            }
+        }
+    };
+    let mut gone = Vec::new();
 
     for root in root_list.iter().filter(|r| r.enabled) {
         if cancel.load(Ordering::Relaxed) {
@@ -120,27 +136,27 @@ pub fn scan(
             summary.cancelled = true;
             break;
         }
+        if !roots::is_online(&root.path) {
+            continue; // unplugged meanwhile: everything after that only looked deleted
+        }
         crate::content::retry_unreachable(&db.writer(), root.id)?;
         // Whatever is left in the snapshot was not found on disk any more.
         known.retain(|path, _| !walker.could_not_look(path));
-        if !known.is_empty() {
-            let mut conn = db.writer();
-            let tx = conn.transaction()?;
-            let mut gone = Vec::new();
-            for k in known.values() {
-                if files::is_still_there(&tx, k)? {
-                    gone.push(k.id);
-                }
-            }
-            summary.removed += files::delete_ids(&tx, &gone)? as u64;
-            tx.commit()?;
-        }
+        gone.extend(known.into_values().map(|k| (k, root)));
     }
 
     if !summary.cancelled {
+        // Only after all locations, because a document may have moved to another one.
+        // By now some may be back, like a file that was just being saved.
+        gone.retain(|(k, root)| {
+            !is_file(&k.path) || exclusions.is_excluded_below(&root.path, Path::new(&k.path))
+        });
+        let gone = gone.into_iter().map(|(k, _)| k).collect();
+        settle_gone(db, gone, since, &mut summary)?;
         let conn = db.writer();
         summary.removed += files::remove_orphans(&conn)? as u64;
         roots::set_setting(&conn, "last_scan_at", &now_ms().to_string())?;
+        roots::remove_setting(&conn, SINCE_KEY)?;
         if summary.removed > 0 {
             // Give freed pages back to the OS so the index never grows without bound.
             crate::db::release_free_pages(&conn)?;
@@ -148,6 +164,56 @@ pub fn scan(
     }
     summary.duration_ms = started.elapsed().as_millis() as u64;
     Ok(summary)
+}
+
+/// True unless there is certainly no file at `path`.
+fn is_file(path: &str) -> bool {
+    match std::fs::metadata(path) {
+        Ok(md) => md.is_file(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Follows documents that are gone from their place to where they are now; removes the rest.
+fn settle_gone(db: &Db, gone: Vec<Known>, since: i64, summary: &mut ScanSummary) -> AppResult<()> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let mut conn = db.writer();
+    let tx = conn.transaction()?;
+    let mut left = Vec::with_capacity(gone.len());
+    for k in gone {
+        // Otherwise the watcher moved it meanwhile.
+        if files::is_still_there(&tx, &k)? {
+            left.push((files::has_history(&tx, k.id)?, k));
+        }
+    }
+    // Where two could claim the same document, the one that has something to lose comes first.
+    left.sort_by_key(|(has_history, k)| (!has_history, k.id));
+    let mut left: Vec<Known> = left.into_iter().map(|(_, k)| k).collect();
+
+    for alike in [Alike::NameAndFolder, Alike::Name, Alike::Date] {
+        let mut twins: HashMap<(i64, Option<i64>), usize> = HashMap::new();
+        for k in &left {
+            *twins.entry((k.size, k.modified_at)).or_default() += 1;
+        }
+        let mut lost = Vec::new();
+        for k in left {
+            // A new name is only believed when nothing else that is gone could be behind it.
+            let sure = alike != Alike::Date || k.size > 0 && twins[&(k.size, k.modified_at)] == 1;
+            if sure && files::follow_move(&tx, &k, alike, since)? {
+                summary.updated += 1;
+                summary.added = summary.added.saturating_sub(1);
+            } else {
+                lost.push(k);
+            }
+        }
+        left = lost;
+    }
+    let ids: Vec<i64> = left.iter().map(|k| k.id).collect();
+    summary.removed += files::delete_ids(&tx, &ids)? as u64;
+    tx.commit()?;
+    Ok(())
 }
 
 struct Walker<'a> {
@@ -493,6 +559,143 @@ mod tests {
         files::find_by_path(&db.reader(), &path.to_string_lossy())
             .unwrap()
             .map(|r| r.id)
+    }
+
+    #[test]
+    fn follows_what_was_moved_while_closed() {
+        let (tmp, db, docs) = setup();
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("Plan.pdf"), b"plan").unwrap();
+        roots::add_root(&mut db.writer(), &other.to_string_lossy()).unwrap();
+        fs::write(docs.join("Offer.pdf"), b"an offer").unwrap();
+        run(&db);
+        let moves = [
+            (docs.join("Offer.pdf"), docs.join("Offer (final).pdf")),
+            (
+                docs.join("Invoice March.pdf"),
+                other.join("Invoice March.pdf"),
+            ),
+        ];
+        let ids = moves.each_ref().map(|(from, _)| id_of(&db, from).unwrap());
+        for (from, to) in &moves {
+            fs::rename(from, to).unwrap();
+        }
+        let summary = run(&db);
+        assert_eq!((summary.added, summary.updated, summary.removed), (0, 2, 0));
+        let now = moves.each_ref().map(|(_, to)| id_of(&db, to).unwrap());
+        assert_eq!(now, ids);
+        assert!(!run(&db).changed());
+    }
+
+    #[test]
+    fn a_stopped_scan_forgets_nothing() {
+        let (tmp, db, docs) = setup();
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("Plan.pdf"), b"plan").unwrap();
+        roots::add_root(&mut db.writer(), &other.to_string_lossy()).unwrap();
+        run(&db);
+        let (from, to) = (docs.join("Budget.XLSX"), docs.join("Clients/Budget.XLSX"));
+        let to = to.components().collect::<std::path::PathBuf>();
+        let id = id_of(&db, &from).unwrap();
+        fs::rename(&from, &to).unwrap();
+        // Stopped between the locations: the document was found at its new place already.
+        let cancel = AtomicBool::new(false);
+        let summary = scan(&db, &cancel, ScanMode::Foreground, |p| {
+            cancel.store(p.files_found > 0, Ordering::Relaxed);
+        })
+        .unwrap();
+        assert!(summary.cancelled);
+        assert_eq!(id_of(&db, &from), Some(id));
+        assert!(id_of(&db, &to).is_some());
+        run(&db);
+        assert_eq!((id_of(&db, &from), id_of(&db, &to)), (None, Some(id)));
+    }
+
+    #[test]
+    fn a_file_that_is_back_when_the_scan_ends_stays() {
+        let (_tmp, db, docs) = setup();
+        run(&db);
+        let (file, aside) = (docs.join("Budget.XLSX"), docs.join("Budget.tmp"));
+        let id = id_of(&db, &file);
+        fs::rename(&file, &aside).unwrap();
+        // Progress is reported at the start and at the end of a location.
+        let mut reports = 0;
+        scan(&db, &AtomicBool::new(false), ScanMode::Foreground, |_| {
+            reports += 1;
+            if reports == 2 {
+                fs::rename(&aside, &file).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(id_of(&db, &file), id);
+    }
+
+    #[test]
+    fn a_location_that_goes_offline_during_its_scan_keeps_its_rows() {
+        let (tmp, db, docs) = setup();
+        run(&db);
+        let summary = run_while(&db, || {
+            fs::rename(&docs, tmp.path().join("unplugged")).unwrap();
+        });
+        assert_eq!(summary.removed, 0);
+        assert_eq!(names(&db).len(), 3);
+    }
+
+    #[test]
+    fn copies_are_told_apart_when_their_folder_moves() {
+        let (_tmp, db, docs) = setup();
+        for copy in ["A", "B"] {
+            fs::create_dir_all(docs.join("Old").join(copy)).unwrap();
+            fs::copy(
+                docs.join("Budget.XLSX"),
+                docs.join("Old").join(copy).join("Plan.xlsx"),
+            )
+            .unwrap();
+        }
+        let date = fs::metadata(docs.join("Old/A/Plan.xlsx"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let b = fs::File::options()
+            .write(true)
+            .open(docs.join("Old/B/Plan.xlsx"));
+        b.unwrap().set_modified(date).unwrap();
+        run(&db);
+        let id = id_of(&db, &docs.join("Old").join("B").join("Plan.xlsx")).unwrap();
+        fs::rename(docs.join("Old"), docs.join("New")).unwrap();
+        assert_eq!(run(&db).removed, 0);
+        let now = docs.join("New").join("B").join("Plan.xlsx");
+        assert_eq!(id_of(&db, &now), Some(id));
+        // One of two copies is all that is left: it goes on as the favourite.
+        db.writer()
+            .execute("UPDATE files SET is_favourite = 1 WHERE id = ?1", [id])
+            .unwrap();
+        fs::rename(&now, docs.join("Plan.xlsx")).unwrap();
+        fs::remove_dir_all(docs.join("New")).unwrap();
+        run(&db);
+        assert_eq!(id_of(&db, &docs.join("Plan.xlsx")), Some(id));
+    }
+
+    #[test]
+    fn never_guesses_where_a_document_went() {
+        let (_tmp, db, docs) = setup();
+        let date = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write = |name: &str| {
+            fs::write(docs.join(name), b"same size").unwrap();
+            let file = fs::File::options().write(true).open(docs.join(name));
+            file.unwrap().set_modified(date).unwrap();
+        };
+        write("One.pdf");
+        write("Two.pdf");
+        run(&db);
+        // Either could have become the new one, so neither did.
+        fs::remove_file(docs.join("One.pdf")).unwrap();
+        fs::remove_file(docs.join("Two.pdf")).unwrap();
+        write("Three.pdf");
+        let summary = run(&db);
+        assert_eq!((summary.added, summary.updated, summary.removed), (1, 0, 2));
     }
 
     #[test]
