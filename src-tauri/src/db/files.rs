@@ -27,6 +27,7 @@ pub struct FileRecord {
 #[derive(Debug, Clone)]
 pub struct Known {
     pub id: i64,
+    pub path: String,
     pub name: String,
     pub size: i64,
     pub modified_at: Option<i64>,
@@ -43,10 +44,12 @@ pub fn snapshot(conn: &Connection, root_id: i64) -> AppResult<HashMap<String, Kn
     let mut stmt =
         conn.prepare("SELECT id, path, name, size, modified_at FROM files WHERE root_id = ?1")?;
     let rows = stmt.query_map([root_id], |r| {
+        let path: String = r.get(1)?;
         Ok((
-            r.get::<_, String>(1)?.to_lowercase(),
+            path.to_lowercase(),
             Known {
                 id: r.get(0)?,
+                path,
                 name: r.get(2)?,
                 size: r.get(3)?,
                 modified_at: r.get(4)?,
@@ -191,8 +194,15 @@ pub fn delete_ids(conn: &Connection, ids: &[i64]) -> AppResult<usize> {
     Ok(removed)
 }
 
-/// Drops rows that belong to no root any more (their root was removed or replaced and the
-/// file was not found again by the following scan).
+/// True while a row is still where `known` saw it. The live watcher keeps working during a
+/// scan: a document it moved meanwhile is not gone from its old place, it is somewhere else.
+pub fn is_still_there(conn: &Connection, known: &Known) -> AppResult<bool> {
+    let mut stmt = conn.prepare_cached("SELECT 1 FROM files WHERE id = ?1 AND path = ?2")?;
+    Ok(stmt.exists(params![known.id, known.path])?)
+}
+
+/// Drops rows that belong to no root (left by versions before 1.2.5 when a location was
+/// replaced by a folder above it, and not found again since).
 pub fn remove_orphans(conn: &Connection) -> AppResult<usize> {
     Ok(conn.execute("DELETE FROM files WHERE root_id IS NULL", [])?)
 }
@@ -380,6 +390,8 @@ pub fn attach_tags(conn: &Connection, rows: &mut [FileRow]) -> AppResult<()> {
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     pub total: i64,
+    /// There are more matches than `total`: a search only ranks so many.
+    pub capped: bool,
     pub offset: i64,
     pub items: Vec<FileRow>,
 }
@@ -413,6 +425,7 @@ pub fn list_files(conn: &Connection, q: &ListQuery) -> AppResult<Page> {
 
     Ok(Page {
         total,
+        capped: false,
         offset,
         items,
     })
@@ -506,7 +519,8 @@ pub struct Details {
     pub file: FileRow,
     /// The start of the document's text, if it has been read.
     pub excerpt: Option<String>,
-    /// 0 = waiting to be read, 1 = read, 2 = not readable format / too large, 3 = failed.
+    /// 0 = waiting to be read, 1 = read, 2 = not readable format / too large, 3 = failed,
+    /// 4 = could not be opened for now.
     pub text_status: i64,
 }
 

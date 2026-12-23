@@ -1,4 +1,7 @@
 //! The IPC surface: everything the UI can ask the Rust core to do.
+//!
+//! Commands that touch the index or the disk are marked `(async)`: they run on a worker thread,
+//! so a slow drive or a busy index never freezes the window.
 
 use std::sync::atomic::Ordering;
 
@@ -17,7 +20,7 @@ use crate::indexer::scanner::ScanMode;
 use crate::indexer::watcher;
 use crate::search::{self, SearchQuery};
 use crate::shell;
-use crate::state::AppState;
+use crate::state::{lock, AppState};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,17 +31,20 @@ pub struct Overview {
     pub scanning: bool,
     /// Number of folders being watched live, or `None` if not watching.
     pub watching: Option<usize>,
+    /// The system's watch limit is reached: some folders are only rescanned regularly.
+    pub watch_limited: bool,
     /// Documents whose text is still waiting to be read.
     pub content_pending: i64,
     /// Extensions the user chose not to index.
     pub disabled_formats: Vec<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_overview(app: AppHandle, state: State<'_, AppState>) -> AppResult<Overview> {
     // Asked before the reader is taken: the watcher takes its own lock first and the reader
     // second when it restarts, so taking them here in the other order could lock both up.
     let watching = watcher::watched_locations(&app);
+    let watch_limited = watcher::is_limited(&app);
     let conn = state.db.reader();
     Ok(Overview {
         stats: files::stats(&conn)?,
@@ -46,17 +52,18 @@ pub fn get_overview(app: AppHandle, state: State<'_, AppState>) -> AppResult<Ove
         last_scan_at: roots::get_setting(&conn, "last_scan_at")?.and_then(|v| v.parse().ok()),
         scanning: state.scanning.load(Ordering::SeqCst),
         watching,
+        watch_limited,
         content_pending: crate::content::pending_count(&conn)?,
         disabled_formats: Formats::load(&conn)?.disabled_list(),
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_files(state: State<'_, AppState>, query: ListQuery) -> AppResult<Page> {
     files::list_files(&state.db.reader(), &query)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn search_files(state: State<'_, AppState>, query: SearchQuery) -> AppResult<Page> {
     search::search(&state.db.reader(), &query)
 }
@@ -68,15 +75,20 @@ pub fn search_files(state: State<'_, AppState>, query: SearchQuery) -> AppResult
 fn existing_path(state: &AppState, id: i64) -> AppResult<String> {
     let path = files::path_of(&state.db.reader(), id)?
         .ok_or_else(|| AppError::msg("This document is no longer in the index."))?;
-    if !std::path::Path::new(&path).exists() {
-        let offline = roots::list_roots(&state.db.reader())?
+    // An error means "can't tell" (access denied, network trouble), which is no reason to forget
+    // the document.
+    let found = std::path::Path::new(&path).try_exists();
+    if !matches!(found, Ok(true)) {
+        // By itself, so that a slow drive below doesn't keep others from reading the index.
+        let locations = roots::list_roots(&state.db.reader())?;
+        let online = locations
             .iter()
             .filter(|r| roots::is_within(&path, &r.path))
             .max_by_key(|r| r.path.len())
-            .is_some_and(|r| !std::path::Path::new(&r.path).is_dir());
-        if offline {
+            .is_none_or(|r| roots::is_online(&r.path));
+        if found.is_err() || !online {
             return Err(AppError::msg(
-                "This file's drive or folder isn't connected right now. Connect it and try again.",
+                "This document can't be reached right now. Connect its drive or check the folder's permissions, then try again.",
             ));
         }
         files::delete_ids(&state.db.writer(), &[id])?;
@@ -87,7 +99,7 @@ fn existing_path(state: &AppState, id: i64) -> AppResult<String> {
     Ok(path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_file(state: State<'_, AppState>, id: i64) -> AppResult<()> {
     let path = existing_path(&state, id)?;
     tauri_plugin_opener::open_path(&path, None::<&str>)
@@ -95,7 +107,7 @@ pub fn open_file(state: State<'_, AppState>, id: i64) -> AppResult<()> {
     files::record_open(&state.db.writer(), id, now_ms())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reveal_file(state: State<'_, AppState>, id: i64) -> AppResult<()> {
     let path = existing_path(&state, id)?;
     tauri_plugin_opener::reveal_item_in_dir(&path)
@@ -136,21 +148,21 @@ pub fn open_website(page: String) -> AppResult<()> {
         .map_err(|e| AppError::msg(format!("Could not open the browser: {e}")))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_root(app: AppHandle, state: State<'_, AppState>, path: String) -> AppResult<Root> {
     let root = roots::add_root(&mut state.db.writer(), &path)?;
     watcher::refresh(&app);
     Ok(root)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_root(app: AppHandle, state: State<'_, AppState>, id: i64) -> AppResult<()> {
     roots::remove_root(&state.db.writer(), id)?;
     watcher::refresh(&app);
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_root_enabled(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -162,13 +174,8 @@ pub fn set_root_enabled(
     Ok(())
 }
 
-#[tauri::command]
-pub fn list_exclusions(state: State<'_, AppState>) -> AppResult<Vec<String>> {
-    roots::list_exclusions(&state.db.reader())
-}
-
 /// Adds an exclusion and drops the documents it now covers at once. Returns how many.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_exclusion(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -189,7 +196,7 @@ pub fn add_exclusion(
     Ok(removed)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_exclusion(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -208,25 +215,26 @@ pub fn start_scan(app: AppHandle) -> bool {
 
 #[tauri::command]
 pub fn cancel_scan(state: State<'_, AppState>) {
+    state.scan_again.store(false, Ordering::SeqCst);
     state.cancel.store(true, Ordering::SeqCst);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_favourite(state: State<'_, AppState>, id: i64, on: bool) -> AppResult<()> {
     tags::set_favourite(&state.db.writer(), id, on)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_tags(state: State<'_, AppState>) -> AppResult<Vec<Tag>> {
     tags::list_tags(&state.db.reader())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_tag(state: State<'_, AppState>, name: String) -> AppResult<Tag> {
     tags::create_tag(&state.db.writer(), &name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_tag(
     state: State<'_, AppState>,
     id: i64,
@@ -236,12 +244,12 @@ pub fn update_tag(
     tags::update_tag(&state.db.writer(), id, &name, &color)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_tag(state: State<'_, AppState>, id: i64) -> AppResult<()> {
     tags::delete_tag(&state.db.writer(), id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_file_tag(
     state: State<'_, AppState>,
     file_id: i64,
@@ -251,7 +259,7 @@ pub fn set_file_tag(
     tags::set_file_tag(&state.db.writer(), file_id, tag_id, on)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn file_details(state: State<'_, AppState>, id: i64) -> AppResult<files::Details> {
     files::details(&state.db.reader(), id)?
         .ok_or_else(|| AppError::msg("This document is no longer in the index."))
@@ -261,7 +269,7 @@ pub fn file_details(state: State<'_, AppState>, id: i64) -> AppResult<files::Det
 const MAX_PREVIEW_BYTES: u64 = 30 * 1024 * 1024;
 
 /// Raw bytes of an indexed PDF for the preview panel (by id only, never an arbitrary path).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn preview_pdf(state: State<'_, AppState>, id: i64) -> AppResult<tauri::ipc::Response> {
     let path = existing_path(&state, id)?;
     if !path.to_ascii_lowercase().ends_with(".pdf") {
@@ -350,7 +358,7 @@ pub struct SettingsInfo {
     pub autostart: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_settings(app: AppHandle, state: State<'_, AppState>) -> AppResult<SettingsInfo> {
     // The database reader is one connection behind a lock that can't be taken twice by the
     // same thread. `shell::hotkey_is_custom` reads a setting through it, so the reader must be
@@ -379,7 +387,7 @@ pub fn get_settings(app: AppHandle, state: State<'_, AppState>) -> AppResult<Set
 }
 
 /// Empties the index and starts a fresh scan. Files on disk are not touched.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_index(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
     if state.scanning.load(Ordering::SeqCst) {
         return Err(AppError::msg(
@@ -400,7 +408,7 @@ pub struct StorageInsights {
     pub index_bytes: u64,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn storage_insights(state: State<'_, AppState>) -> AppResult<StorageInsights> {
     let conn = state.db.reader();
     Ok(StorageInsights {
@@ -416,7 +424,7 @@ pub fn storage_insights(state: State<'_, AppState>) -> AppResult<StorageInsights
 pub async fn find_duplicates(app: AppHandle) -> AppResult<Vec<DupGroup>> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let _one_at_a_time = state.dupes.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = lock(&state.dupes);
         dupes::find(&state.db, |p| {
             let _ = app.emit("dupes-progress", p);
         })
@@ -437,7 +445,7 @@ pub struct FormatInfo {
     pub reads_text: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_formats(state: State<'_, AppState>) -> AppResult<Vec<FormatInfo>> {
     let conn = state.db.reader();
     let formats = Formats::load(&conn)?;
@@ -456,7 +464,7 @@ pub fn list_formats(state: State<'_, AppState>) -> AppResult<Vec<FormatInfo>> {
 
 /// Chooses which formats are indexed. Documents of formats turned off leave the index at once;
 /// the UI starts a rescan when a format is turned on. Returns how many were removed.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_formats(
     app: AppHandle,
     state: State<'_, AppState>,

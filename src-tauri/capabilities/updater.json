@@ -1,11 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "updater",
-  "description": "Checking for, installing and restarting into new versions (main window only)",
+  "description": "Main window only: choosing folders; checking for, installing and restarting into new versions",
   "windows": [
     "main"
   ],
   "permissions": [
+    "dialog:allow-open",
+    "core:resources:allow-close",
     "updater:default",
     "process:allow-restart"
   ]

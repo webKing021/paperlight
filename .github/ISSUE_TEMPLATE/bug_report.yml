@@ -25,10 +25,10 @@ body:
     validations:
       required: true
   - type: input
-    id: windows
+    id: system
     attributes:
-      label: Windows version
-      placeholder: "Windows 11 24H2"
+      label: Windows version, or Linux distribution and desktop
+      placeholder: "Windows 11 24H2, or Ubuntu 24.04 with GNOME"
   - type: textarea
     id: extra
     attributes:

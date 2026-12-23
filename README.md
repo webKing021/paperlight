@@ -152,12 +152,11 @@ keeping your index, favourites and tags. If you don't, it keeps working as it is
 ```bash
 npm install
 npm run tauri dev      # run
-npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'
-                       # installer → src-tauri/target/release/bundle/nsis
+npm run tauri build    # installer → src-tauri/target/release/bundle/nsis
 ```
 
 Official releases are also signed for the in-app updater, which needs the project's private
-key; the `--config` override above builds an unsigned installer without it.
+key; the command above builds an unsigned installer without it.
 
 On Windows this needs Node.js 20+, Rust (MSVC) and the Visual Studio C++ Build Tools. On
 Linux it needs Node.js 20+, Rust and the packages listed in `.github/workflows/ci.yml`;

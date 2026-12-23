@@ -39,7 +39,7 @@ export function DocRow({ row, folder }: { row: FileRow; folder?: ReactNode }) {
         <div
           className={clsx(
             "flex justify-end gap-0.5",
-            selected ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+            selected ? "opacity-100" : "opacity-0 focus-within:opacity-100 group-hover:opacity-100",
           )}
         >
           <RowButton title="Open" onClick={() => openFile(row)}>
@@ -54,7 +54,8 @@ export function DocRow({ row, folder }: { row: FileRow; folder?: ReactNode }) {
   );
 }
 
-function RowButton({
+/** A small button at the end of a row. */
+export function RowButton({
   title,
   onClick,
   children,

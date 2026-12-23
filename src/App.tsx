@@ -16,8 +16,8 @@ import { hideSplash } from "./lib/splash";
 import { useDebounced } from "./lib/useDebounced";
 import { useApplyTheme } from "./lib/useTheme";
 import { useIndex, wireIndexEvents } from "./stores";
-import { useUi, type Sort, type View } from "./stores/ui";
-import { wireUpdates } from "./stores/updates";
+import { nextSort, useUi, type Sort, type View } from "./stores/ui";
+import { useUpdates, wireUpdates } from "./stores/updates";
 
 // Report pages are loaded on first visit, keeping the startup bundle small.
 const PAGES = {
@@ -117,16 +117,12 @@ export default function App() {
   const setSort = useUi((s) => s.setSort);
   const rawQuery = useUi((s) => s.query);
   const detailsOpen = useUi((s) => s.detailsOpen);
+  const dialogOpen = useUpdates((s) => s.dialogOpen && "version" in s.status);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const text = useDebounced(rawQuery.trim(), 90);
   const config = useMemo(() => viewConfig(view, tags), [view, tags]);
 
-  const onSort = (key: SortKey) =>
-    setSort(
-      userSort.key === key
-        ? { key, ascending: !userSort.ascending }
-        : { key, ascending: key === "name" },
-    );
+  const onSort = (key: SortKey) => setSort(nextSort(userSort, key));
 
   const list = useMemo(() => {
     if (text) {
@@ -197,44 +193,48 @@ export default function App() {
 
   return (
     <div className="flex h-full flex-col animate-fade">
-      <div className="flex min-h-0 flex-1">
-        <SlidePanel
-          side="left"
-          width={SIDEBAR_WIDTH}
-          rail={SIDEBAR_RAIL}
-          state={sidebarOpen ? "open" : "rail"}
-        >
-          <Sidebar />
-        </SlidePanel>
-        <main className="flex min-w-0 flex-1 flex-col bg-paper">
-          <SearchBar detailsToggle={hasDetails} />
-          <ScanBanner />
-          <section className="min-h-0 flex-1">
-            {list ? (
-              <FileList
-                fetcher={list.fetcher}
-                fetchKey={list.key}
-                revision={revision}
-                title={list.title}
-                emptyTitle={list.emptyTitle}
-                emptyHint={list.emptyHint}
-                highlight={list.highlight}
-                autoSelect={list.autoSelect}
-                sort={list.sortable ? userSort : undefined}
-                onSort={list.sortable ? onSort : undefined}
-              />
-            ) : config.page ? (
-              <Suspense fallback={null}>
-                <config.page />
-              </Suspense>
-            ) : null}
-          </section>
-        </main>
-        <SlidePanel side="right" width={DETAILS_WIDTH} state={hasDetails && detailsOpen ? "open" : "hidden"}>
-          <DetailsPane />
-        </SlidePanel>
+      {/* Out of reach while the update dialog is open: Tab and clicks stay in the dialog. */}
+      <div className="flex min-h-0 flex-1 flex-col" inert={dialogOpen}>
+        <div className="flex min-h-0 flex-1">
+          <SlidePanel
+            side="left"
+            width={SIDEBAR_WIDTH}
+            rail={SIDEBAR_RAIL}
+            state={sidebarOpen ? "open" : "rail"}
+          >
+            <Sidebar />
+          </SlidePanel>
+          <main className="flex min-w-0 flex-1 flex-col bg-paper">
+            <SearchBar detailsToggle={hasDetails} />
+            <ScanBanner />
+            <section className="min-h-0 flex-1">
+              {list ? (
+                <FileList
+                  fetcher={list.fetcher}
+                  fetchKey={list.key}
+                  revision={revision}
+                  title={list.title}
+                  emptyTitle={list.emptyTitle}
+                  emptyHint={list.emptyHint}
+                  highlight={list.highlight}
+                  autoSelect={list.autoSelect}
+                  outdated={rawQuery.trim() !== text}
+                  sort={list.sortable ? userSort : undefined}
+                  onSort={list.sortable ? onSort : undefined}
+                />
+              ) : config.page ? (
+                <Suspense fallback={null}>
+                  <config.page />
+                </Suspense>
+              ) : null}
+            </section>
+          </main>
+          <SlidePanel side="right" width={DETAILS_WIDTH} state={hasDetails && detailsOpen ? "open" : "hidden"}>
+            <DetailsPane />
+          </SlidePanel>
+        </div>
+        <StatusBar />
       </div>
-      <StatusBar />
       <UpdateDialog />
       <Toasts />
     </div>

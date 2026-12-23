@@ -1,6 +1,6 @@
 name: Publish release
 
-# Publishes the draft a finished "Release" run produced, but only when that was asked for:
+# Publishes the draft a finished "Release" run produced (that run has checked it is complete), but only when that was asked for:
 # the repository variable AUTO_PUBLISH must hold exactly that tag (for example v1.2.2).
 # Without it, a release stays a draft until someone publishes it by hand, as before.
 #   gh variable set AUTO_PUBLISH --body v1.2.3     (before or while the release builds)
@@ -24,20 +24,5 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.event.workflow_run.head_branch }}
     steps:
-      - name: Check the draft is complete
-        run: |
-          assets=$(gh api "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name==\"$TAG\" and .draft) | .assets[].name")
-          echo "$assets"
-          for pattern in 'latest\.json$' 'setup\.exe$' 'setup\.exe\.sig$' '\.deb$' '\.rpm$' '\.AppImage$'; do
-            echo "$assets" | grep -Eq "$pattern" || { echo "::error::The draft for $TAG has no file matching $pattern; leaving it unpublished."; exit 1; }
-          done
-          # Installed copies look themselves up in latest.json: without an entry for their kind of
-          # package the update would fail for them.
-          id=$(gh api "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name==\"$TAG\" and .draft) | .assets[] | select(.name==\"latest.json\") | .id")
-          gh api "repos/$GH_REPO/releases/assets/$id" -H "Accept: application/octet-stream" > latest.json
-          jq -e '(.notes | length > 0) and ([.platforms[
-            "windows-x86_64", "linux-x86_64-appimage", "linux-x86_64-deb", "linux-x86_64-rpm"
-          ] | .url and .signature] | all)' latest.json || { echo "::error::latest.json for $TAG is missing notes or a package; leaving it unpublished."; exit 1; }
-
       - name: Publish
         run: gh release edit "$TAG" --draft=false --latest

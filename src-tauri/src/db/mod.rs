@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::Connection;
 
 use crate::error::AppResult;
+use crate::state::lock;
 
 pub struct Db {
     path: PathBuf,
@@ -45,7 +46,7 @@ impl Db {
     }
 
     pub fn writer(&self) -> MutexGuard<'_, Connection> {
-        self.write.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.write)
     }
 
     /// Bytes the index takes on disk (database plus write-ahead log).
@@ -60,7 +61,7 @@ impl Db {
     }
 
     pub fn reader(&self) -> MutexGuard<'_, Connection> {
-        self.read.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.read)
     }
 }
 

@@ -21,7 +21,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use crate::db::roots;
 use crate::error::{AppError, AppResult};
 use crate::indexer::{self, scanner::ScanMode};
-use crate::state::AppState;
+use crate::state::{lock, AppState};
 
 const MAIN: &str = "main";
 const QUICK: &str = "quick";
@@ -38,6 +38,14 @@ const MAIN_SHOW_FALLBACK: Duration = Duration::from_millis(1500);
 pub fn started_hidden() -> bool {
     std::env::args().any(|a| a == "--hidden")
 }
+
+/// Under which name Paperlight is listed to start with the system. A development build has its
+/// own, or it would take over the entry of the installed Paperlight.
+pub const AUTOSTART_NAME: &str = if cfg!(debug_assertions) {
+    "Paperlight (dev)"
+} else {
+    "Paperlight"
+};
 
 /// The tray's autostart item.
 const STARTUP_LABEL: &str = if cfg!(windows) {
@@ -68,10 +76,6 @@ struct QuickIdle {
     timer_running: bool,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Brings Paperlight forward (used when it is launched a second time).
 pub fn focus_main(app: &AppHandle) {
     off_main_thread(app, open_main);
@@ -80,11 +84,45 @@ pub fn focus_main(app: &AppHandle) {
 pub fn setup(app: &AppHandle) -> AppResult<()> {
     app.manage(ShellState::default());
     register_hotkey(app);
+    if cfg!(windows) && autostart_enabled(app) {
+        // The program may have moved to another folder since. Not on Linux, where writing the
+        // entry again would undo it being switched off in the desktop's own settings.
+        if let Err(e) = set_autostart(app, true) {
+            eprintln!("paperlight: {e}");
+        }
+    }
     build_tray(app)?;
-    if !started_hidden() {
+    // An update restarts Paperlight the way it was started, which may have been hidden. The
+    // window it was started from must not just vanish.
+    if first_start_of_version(app)? || !started_hidden() {
         show_main(app)?;
     }
     Ok(())
+}
+
+/// True once after every update (and on the very first start).
+fn first_start_of_version(app: &AppHandle) -> AppResult<bool> {
+    let db = &app.state::<AppState>().db;
+    let version = app.package_info().version.to_string();
+    let last = roots::get_setting(&db.reader(), "version")?;
+    if last.as_deref() == Some(version.as_str()) {
+        return Ok(false);
+    }
+    roots::set_setting(&db.writer(), "version", &version)?;
+    Ok(true)
+}
+
+/// Windows may only show Paperlight's own pages, whatever a script in them asks for.
+fn is_own_page(url: &tauri::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    match url.scheme() {
+        "tauri" => host == "localhost",
+        "http" | "https" => {
+            host == "tauri.localhost" || cfg!(debug_assertions) && host == "localhost"
+        }
+        "about" => true,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -104,6 +142,7 @@ pub fn show_main(app: &AppHandle) -> AppResult<()> {
         .title("Paperlight")
         .inner_size(1200.0, 780.0)
         .min_inner_size(900.0, 560.0)
+        .on_navigation(is_own_page)
         .center()
         .background_color(PAPER_LIGHT)
         .visible(false)
@@ -331,6 +370,7 @@ fn quick_window(app: &AppHandle) -> AppResult<WebviewWindow> {
     let window = WebviewWindowBuilder::new(app, QUICK, WebviewUrl::default())
         .title("Paperlight quick search")
         .inner_size(680.0, 460.0)
+        .on_navigation(is_own_page)
         .resizable(false)
         .decorations(false)
         // Undecorated + shadow = native Windows 11 rounded corners and drop shadow.
@@ -507,7 +547,8 @@ pub fn set_hotkey(app: &AppHandle, keys: Option<&str>) -> AppResult<Option<Strin
 
 fn quick_label(hotkey: Option<&str>) -> String {
     match hotkey {
-        Some(key) => format!("Quick search\t{}", key.replace("Super", "Win")),
+        Some(key) if cfg!(windows) => format!("Quick search\t{}", key.replace("Super", "Win")),
+        Some(key) => format!("Quick search\t{key}"),
         None => "Quick search".to_string(),
     }
 }
@@ -533,11 +574,7 @@ fn open_main(app: &AppHandle) {
 }
 
 pub fn hotkey(app: &AppHandle) -> Option<String> {
-    app.state::<ShellState>()
-        .hotkey
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    lock(&app.state::<ShellState>().hotkey).clone()
 }
 
 pub fn autostart_enabled(app: &AppHandle) -> bool {
@@ -552,13 +589,7 @@ pub fn set_autostart(app: &AppHandle, on: bool) -> AppResult<()> {
         launcher.disable()
     };
     result.map_err(|e| AppError::msg(format!("Could not change startup setting: {e}")))?;
-    if let Some(item) = app
-        .state::<ShellState>()
-        .startup_item
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
+    if let Some(item) = lock(&app.state::<ShellState>().startup_item).as_ref() {
         let _ = item.set_checked(on);
     }
     Ok(())
@@ -639,6 +670,15 @@ fn tauri_err(e: impl std::fmt::Display) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_stay_on_their_own_pages() {
+        let own = |url: &str| is_own_page(&url.parse().unwrap());
+        assert!(own("tauri://localhost/") && own("http://tauri.localhost/index.html"));
+        assert!(!own("https://example.com/?text=secret"));
+        assert!(!own("https://tauri.localhost.example.com/"));
+        assert!(!own("file:///C:/Users/me/a.html"));
+    }
 
     #[test]
     fn window_place_round_trips_and_rejects_nonsense() {

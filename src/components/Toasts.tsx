@@ -6,7 +6,7 @@ export function Toasts() {
   const toasts = useUi((s) => s.toasts);
   const dismiss = useUi((s) => s.dismissToast);
   return (
-    <div className="pointer-events-none fixed bottom-10 right-5 z-50 flex flex-col items-end gap-2">
+    <div role="status" className="pointer-events-none fixed bottom-10 right-5 z-50 flex flex-col items-end gap-2">
       {toasts.map((t) => (
         <button
           type="button"

@@ -7,7 +7,7 @@ import { useUi } from "./ui";
 
 /**
  * In-app updates. New versions are published on GitHub Releases with a signed latest.json;
- * Paperlight reads it a few seconds after each launch and at most twice a day after that (one
+ * Paperlight reads it a few seconds after its window opens and at most twice a day after that (one
  * small request, no timers while idle) and downloads nothing until the user chooses "Update now".
  *
  * On Linux an update replaces the package this copy came from: an AppImage swaps its own file,
@@ -36,7 +36,7 @@ interface UpdateState {
   /** Look for updates on launch, and when the window comes back (at most every 12 hours). */
   auto: boolean;
   setAuto: (on: boolean) => void;
-  /** The "new version" dialog (opens by itself once each time Paperlight is started). */
+  /** The "new version" dialog (opens by itself, but not again soon after it was closed). */
   dialogOpen: boolean;
   /** Updates install from inside the app (everywhere except Linux copies built from source). */
   inApp: boolean;
@@ -61,11 +61,16 @@ let checking = false;
 /** "Check for updates" was pressed while a background check was still running. */
 let askedMeanwhile = false;
 /**
- * The version this launch has already announced with the dialog. Each start of Paperlight
- * announces a waiting update once; "Later" then leaves only the sidebar entry until the next
- * start. (It used to be once per version for good, so an update put off once was easy to miss.)
+ * The version the dialog last announced by itself, and when. The window is made anew each time it
+ * opens from the tray, so this is kept outside it: "Not now" leaves only the sidebar entry for the
+ * next half day, and then the update is offered again rather than forgotten.
  */
-let announced: string | null = null;
+const ANNOUNCED_KEY = "paperlight.updates.announced";
+
+function wasAnnounced(version: string): boolean {
+  const [last, at] = (load(ANNOUNCED_KEY) ?? "").split(" ");
+  return last === version && Date.now() - Number(at) < INTERVAL;
+}
 
 function load(key: string): string | null {
   try {
@@ -98,14 +103,14 @@ export const useUpdates = create<UpdateState>((set, get) => ({
   openDialog: () => {
     const { status } = get();
     if ("version" in status) {
-      announced = status.version;
+      save(ANNOUNCED_KEY, `${status.version} ${Date.now()}`);
       set({ dialogOpen: true });
     }
   },
   closeDialog: () => set({ dialogOpen: false }),
   checkNow: async (manual = false) => {
-    const busy = get().status.state;
-    if (busy === "downloading" || busy === "installing") return;
+    const isInstalling = () => ["downloading", "installing"].includes(get().status.state);
+    if (isInstalling()) return;
     if (checking) {
       // A background check is already on its way: let it answer as the manual one would.
       if (manual) {
@@ -123,6 +128,11 @@ export const useUpdates = create<UpdateState>((set, get) => ({
         set({ inApp: kind !== null, asksPassword: kind === "deb" || kind === "rpm" });
       }
       const update = await check(get().inApp ? undefined : { target: NOTICE_TARGET });
+      if (isInstalling()) {
+        // "Update now" was pressed while this was on its way: leave that update alone.
+        await update?.close().catch(() => {});
+        return;
+      }
       manual = manual || askedMeanwhile;
       await pending?.close().catch(() => {});
       pending = update;
@@ -133,11 +143,10 @@ export const useUpdates = create<UpdateState>((set, get) => ({
         return;
       }
       set({ checkedAt, status: { state: "available", version: update.version, notes: update.body ?? "" } });
-      // Announce it once per launch; after that the sidebar entry keeps it in reach.
-      if (manual || announced !== update.version) get().openDialog();
+      if (manual || !wasAnnounced(update.version)) get().openDialog();
     } catch (e) {
       // Offline or GitHub unreachable: only worth mentioning when the user asked.
-      if (manual || askedMeanwhile) set({ status: { state: "error", message: describe(e) } });
+      if (manual || askedMeanwhile) set({ status: { state: "error", message: describe(e, "Couldn't check for updates") } });
       else if (get().status.state === "checking") set({ status: { state: "idle" } });
     } finally {
       checking = false;
@@ -185,14 +194,14 @@ export const useUpdates = create<UpdateState>((set, get) => ({
     } catch (e) {
       // Keep the offer open so "Update now" can be tried again.
       set({ status: { state: "available", version, notes } });
-      useUi.getState().toast(describe(e), "error");
+      useUi.getState().toast(describe(e, "Couldn't update"), "error");
     }
   },
 }));
 
-function describe(e: unknown): string {
+function describe(e: unknown, what: string): string {
   const text = String(e).replace(/^Error:\s*/, "");
-  return text ? `Couldn't update: ${text}` : "Couldn't reach the update server.";
+  return text ? `${what}: ${text}` : `${what}.`;
 }
 
 /** Checks in the background when automatic checks are on and the last one is old enough. */

@@ -32,9 +32,10 @@ import {
   toggleTag,
 } from "../lib/actions";
 import type { FileRow, Page, SortKey, Tag } from "../lib/api";
-import { formatDateTime, formatRelative, formatSize } from "../lib/format";
+import { formatDateTime, formatRelative, formatSize, plural } from "../lib/format";
 import { useIndex } from "../stores";
 import { useUi, type Sort } from "../stores/ui";
+import { RowButton } from "./DocRow";
 import { FileIcon } from "./FileIcon";
 import { FolderChooser } from "./FolderChooser";
 import { TagDot } from "./TagDot";
@@ -69,65 +70,114 @@ export type Fetcher = (offset: number, limit: number) => Promise<Page>;
  * Loads a (possibly huge) result set page by page, only fetching pages that scroll into view.
  * Old pages stay visible until a reload arrives, so live updates don't flicker.
  */
-function usePagedFiles(fetcher: Fetcher, key: string, revision: number, pageSize: number) {
-  const [total, setTotal] = useState<number | null>(null);
+function usePagedFiles(
+  fetcher: Fetcher,
+  key: string,
+  revision: number,
+  pageSize: number,
+  /** Row to keep loaded even when it is scrolled away (-1: none). */
+  keep: number,
+  /** The same query was loaded again: rows may have moved. */
+  onReload: () => void,
+) {
+  /** What is listed right now. Its `key` stays behind `key` until a new query is answered. */
+  const [result, setResult] = useState<{ key: string; total: number; capped: boolean } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  /** Counts what arrived, so the list asks again for pages a reload has dropped. */
+  const [version, arrived] = useReducer((x: number) => x + 1, 0);
   const pages = useRef(new Map<number, FileRow[]>());
   const loading = useRef(new Set<number>());
+  const inView = useRef<number[]>([0]);
   const generation = useRef(0);
-  const lastKey = useRef(key);
-  const fetcherRef = useRef(fetcher);
-  fetcherRef.current = fetcher;
+  const loadedKey = useRef<string | null>(null);
+  const latest = useRef({ fetcher, keep, onReload });
+  latest.current = { fetcher, keep, onReload };
   // Only ever changes together with `key` (search vs. browsing), which resets the pages.
   const size = useRef(pageSize);
   size.current = pageSize;
-  const [, rerender] = useReducer((x: number) => x + 1, 0);
+
+  const fetchPage = useCallback(
+    (pageNo: number) => latest.current.fetcher(pageNo * size.current, size.current),
+    [],
+  );
+  const pageOf = (index: number) => Math.floor(index / size.current);
 
   useEffect(() => {
     const gen = ++generation.current;
-    // Same query, new data (edit or live change): reload every page that was on screen so
-    // nothing blanks out. A different query starts from the first page.
-    const sameQuery = lastKey.current === key;
-    lastKey.current = key;
-    const wanted = sameQuery && pages.current.size ? [...pages.current.keys()] : [0];
-    Promise.all(
-      wanted.map((p) =>
-        fetcherRef.current(p * size.current, size.current).then((page) => [p, page] as const),
-      ),
-    ).then(
+    // Same query, new data (edit or live change): reload the pages on screen so nothing blanks
+    // out. A different query starts from the first page.
+    const sameQuery = loadedKey.current === key;
+    const wanted = new Set([0]); // always: what was just opened or changed moves to the top
+    if (sameQuery) {
+      inView.current.forEach((p) => wanted.add(p));
+      if (latest.current.keep >= 0) wanted.add(pageOf(latest.current.keep));
+    }
+    Promise.all([...wanted].map((p) => fetchPage(p).then((page) => [p, page] as const))).then(
       (results) => {
         if (gen !== generation.current) return;
         pages.current = new Map(results.map(([p, page]) => [p, page.items]));
         loading.current = new Set();
-        setTotal(results[0][1].total);
-        rerender();
+        loadedKey.current = key;
+        const { total, capped } = results[0][1];
+        setResult({ key, total, capped });
+        setError(null);
+        if (sameQuery) latest.current.onReload();
+        arrived();
       },
-      () => gen === generation.current && setTotal(0),
-    );
-  }, [key, revision]);
-
-  const ensure = useCallback((index: number) => {
-    const pageNo = Math.floor(index / size.current);
-    if (pages.current.has(pageNo) || loading.current.has(pageNo)) return;
-    loading.current.add(pageNo);
-    const gen = generation.current;
-    fetcherRef.current(pageNo * size.current, size.current).then(
-      (page) => {
+      (e) => {
         if (gen !== generation.current) return;
-        pages.current.set(pageNo, page.items);
-        rerender();
+        loading.current = new Set(); // their answers are ignored now, so ask again
+        // What is listed still answers this query, or it belongs to the one before.
+        if (!sameQuery) {
+          pages.current = new Map();
+          loadedKey.current = null;
+          setResult(null);
+        }
+        setError(String(e));
+        arrived();
       },
-      // Forget the failed attempt, so the page is asked for again when it next scrolls into
-      // view instead of staying a row of placeholders for good.
-      () => gen === generation.current && loading.current.delete(pageNo),
     );
-  }, []);
+  }, [key, revision, fetchPage]);
+
+  /** Tells which rows are on screen, and loads their pages. */
+  const show = useCallback(
+    (indexes: number[]) => {
+      if (indexes.length === 0) return;
+      inView.current = [...new Set(indexes.map(pageOf))];
+      const gen = generation.current;
+      for (const pageNo of inView.current) {
+        if (pages.current.has(pageNo) || loading.current.has(pageNo)) continue;
+        loading.current.add(pageNo);
+        fetchPage(pageNo).then(
+          (page) => {
+            if (gen !== generation.current) return;
+            pages.current.set(pageNo, page.items);
+            arrived();
+          },
+          // Forget the failed attempt, so the page is asked for again when it next scrolls into
+          // view instead of staying a row of placeholders for good.
+          () => gen === generation.current && loading.current.delete(pageNo),
+        );
+      }
+    },
+    [fetchPage],
+  );
 
   const getRow = useCallback(
-    (index: number) => pages.current.get(Math.floor(index / size.current))?.[index % size.current],
+    (index: number) => pages.current.get(pageOf(index))?.[index % size.current],
     [],
   );
 
-  return { total, getRow, ensure };
+  /** Where a document is in the loaded pages, or -1. */
+  const indexOf = useCallback((id: number) => {
+    for (const [pageNo, rows] of pages.current) {
+      const at = rows.findIndex((row) => row.id === id);
+      if (at >= 0) return pageNo * size.current + at;
+    }
+    return -1;
+  }, []);
+
+  return { result, error, version, getRow, indexOf, show };
 }
 
 interface FileListProps {
@@ -142,11 +192,21 @@ interface FileListProps {
   highlight?: string[];
   /** Select the first row automatically (search results: Enter opens the best match). */
   autoSelect?: boolean;
+  /** More was typed than `fetchKey` says yet. */
+  outdated?: boolean;
   /** Current sort, when the list can be sorted by clicking column headers. */
   sort?: Sort;
   onSort?: (key: SortKey) => void;
   /** Shown at the right of the title (e.g. a search box); stays visible when the list is empty. */
   toolbar?: ReactNode;
+}
+
+/** Whether a key press is meant for the list, and not for what has the focus. */
+function isForList(e: KeyboardEvent): boolean {
+  if (document.querySelector('[aria-modal="true"]')) return false;
+  if (!(e.target instanceof Element)) return true;
+  if (e.target.closest("input, textarea, select")) return e.target.matches("[data-moves-list]");
+  return !(e.key === "Enter" && e.target.closest("button, a"));
 }
 
 interface MenuState {
@@ -156,16 +216,27 @@ interface MenuState {
 }
 
 export function FileList(props: FileListProps) {
-  const { fetcher, fetchKey, revision, title, emptyTitle, emptyHint, highlight, autoSelect } =
+  const { fetcher, fetchKey, revision, title, emptyTitle, emptyHint, highlight, autoSelect, outdated } =
     props;
-  const { total, getRow, ensure } = usePagedFiles(
+  const tags = useIndex((s) => s.tags);
+  const [selected, setSelected] = useState(-1);
+  const { result, error, version, getRow, indexOf, show } = usePagedFiles(
     fetcher,
     fetchKey,
     revision,
     highlight ? SEARCH_PAGE_SIZE : PAGE_SIZE,
+    selected,
+    // The selection belongs to a document, not to a place in the list.
+    () => {
+      const id = useUi.getState().selectedId;
+      if (id !== null) setSelected(indexOf(id));
+    },
   );
-  const tags = useIndex((s) => s.tags);
-  const [selected, setSelected] = useState(-1);
+  const total = result?.total ?? (error ? 0 : null);
+  /** The rows answer what was typed. Until then no key may act on them. */
+  const ready = !outdated && result?.key === fetchKey;
+  /** Enter, pressed before the results came: opens the best match as soon as they do. */
+  const early = useRef<{ reveal: boolean } | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowHeight = highlight ? SEARCH_ROW_HEIGHT : ROW_HEIGHT;
@@ -179,9 +250,7 @@ export function FileList(props: FileListProps) {
   });
   const items = virtualizer.getVirtualItems();
 
-  useEffect(() => {
-    for (const item of items) ensure(item.index);
-  }, [items, ensure]);
+  useEffect(() => show(items.map((item) => item.index)), [items, version, show]);
 
   // Tell the details panel which document is selected.
   const setSelectedId = useUi((s) => s.setSelectedId);
@@ -194,6 +263,13 @@ export function FileList(props: FileListProps) {
     virtualizer.measure();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fetchKey]);
+
+  useEffect(() => {
+    const row = ready && early.current ? getRow(selected) : undefined;
+    if (!row || !early.current) return;
+    (early.current.reveal ? revealFile : openFile)(row);
+    early.current = null;
+  }, [ready, selected, version, getRow]);
 
   /** Opens the row menu under the selected row (keyboard). */
   const menuForSelected = useCallback(
@@ -210,9 +286,17 @@ export function FileList(props: FileListProps) {
   // Ctrl+Shift+C copy path · Ctrl+D favourite · Ctrl+T tags
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!total || menu) return;
+      early.current = null; // any other key means something else is wanted now
+      if (menu || e.defaultPrevented || !isForList(e)) return;
+      if (!ready) {
+        if (e.key === "Enter") early.current = { reveal: e.ctrlKey };
+        return;
+      }
+      if (!total) return;
       const move = (to: number) => {
         e.preventDefault();
+        // Enter should now open the document, not press the button that was clicked last.
+        if (document.activeElement instanceof HTMLButtonElement) document.activeElement.blur();
         const next = Math.max(0, Math.min(total - 1, to));
         setSelected(next);
         virtualizer.scrollToIndex(next, { align: "auto" });
@@ -251,14 +335,14 @@ export function FileList(props: FileListProps) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [total, selected, menu, getRow, virtualizer, menuForSelected]);
+  }, [total, selected, menu, ready, getRow, virtualizer, menuForSelected]);
 
   const header = (
     <div className="flex min-h-[52px] shrink-0 items-center gap-2.5 px-5 pb-1.5 pt-3">
       <h2 className="truncate font-display text-[17px] font-semibold tracking-[-0.01em] text-ink">{title}</h2>
       {total !== null && (
         <span className="shrink-0 pt-0.5 text-[12.5px] tabular-nums text-pencil">
-          {total.toLocaleString()} {total === 1 ? "document" : "documents"}
+          {result?.capped ? `${total.toLocaleString()}+ documents` : plural(total, "document")}
         </span>
       )}
       {props.toolbar && <div className="ml-auto shrink-0">{props.toolbar}</div>}
@@ -266,12 +350,17 @@ export function FileList(props: FileListProps) {
   );
 
   if (total === 0) {
-    if (!props.toolbar) return <EmptyState title={emptyTitle} hint={emptyHint} />;
+    const empty = error ? (
+      <EmptyState title="Couldn't load your documents" hint={error} />
+    ) : (
+      <EmptyState title={emptyTitle} hint={emptyHint} />
+    );
+    if (!props.toolbar) return empty;
     return (
       <div className="flex h-full flex-col">
         {header}
         <div className="min-h-0 flex-1 border-t border-line">
-          <EmptyState title={emptyTitle} hint={emptyHint} />
+          {empty}
         </div>
       </div>
     );
@@ -451,10 +540,10 @@ function Row({ row, rowTags, selected, highlight, onSelect, onMenu }: RowProps) 
       <div
         className={clsx(
           "flex justify-end gap-0.5 transition-opacity duration-100",
-          selected ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+          selected ? "opacity-100" : "opacity-0 focus-within:opacity-100 group-hover:opacity-100",
         )}
       >
-        <IconButton
+        <RowButton
           title={row.isFavourite ? "Remove from favourites (Ctrl+D)" : "Add to favourites (Ctrl+D)"}
           onClick={() => toggleFavourite(row)}
         >
@@ -462,40 +551,15 @@ function Row({ row, rowTags, selected, highlight, onSelect, onMenu }: RowProps) 
             className={clsx("size-[15px]", row.isFavourite && "fill-lamp text-lamp")}
             strokeWidth={1.7}
           />
-        </IconButton>
-        <IconButton title="Show in folder (Ctrl+Enter)" onClick={() => revealFile(row)}>
+        </RowButton>
+        <RowButton title="Show in folder (Ctrl+Enter)" onClick={() => revealFile(row)}>
           <FolderOpen className="size-[15px]" strokeWidth={1.7} />
-        </IconButton>
-        <IconButton title="Copy path (Ctrl+Shift+C)" onClick={() => copyPath(row)}>
+        </RowButton>
+        <RowButton title="Copy path (Ctrl+Shift+C)" onClick={() => copyPath(row)}>
           <ClipboardCopy className="size-[15px]" strokeWidth={1.7} />
-        </IconButton>
+        </RowButton>
       </div>
     </div>
-  );
-}
-
-function IconButton({
-  title,
-  onClick,
-  children,
-}: {
-  title: string;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      title={title}
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      onDoubleClick={(e) => e.stopPropagation()}
-      className="flex size-7 items-center justify-center rounded-md text-graphite hover:bg-paper hover:text-ink"
-    >
-      {children}
-    </button>
   );
 }
 

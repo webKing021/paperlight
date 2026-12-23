@@ -2,12 +2,14 @@ import { create } from "zustand";
 import {
   api,
   events,
+  type DupGroup,
   type Overview,
   type ScanProgress,
   type ScanSummary,
   type ShellInfo,
   type Tag,
 } from "../lib/api";
+import { useUi } from "./ui";
 
 interface IndexState {
   overview: Overview | null;
@@ -20,8 +22,8 @@ interface IndexState {
   /** Bumped whenever the index content changes so file lists reload. */
   revision: number;
   tags: Tag[];
-  /** Sets found by the last look at Duplicates; null until that view has been opened. */
-  duplicateSets: number | null;
+  /** What the last look at Duplicates found; null until that view has been opened. */
+  duplicates: DupGroup[] | null;
   shell: ShellInfo | null;
   refresh: () => Promise<void>;
   refreshTags: () => Promise<void>;
@@ -29,6 +31,12 @@ interface IndexState {
   touched: () => void;
   startScan: () => Promise<void>;
   cancelScan: () => Promise<void>;
+}
+
+/** At startup a failed read of the index is the whole story; later it is only worth a note. */
+function readFailed(e: unknown) {
+  if (useIndex.getState().overview === null) useIndex.setState({ error: String(e) });
+  else useUi.getState().toast(String(e), "error");
 }
 
 export const useIndex = create<IndexState>((set, get) => ({
@@ -40,14 +48,14 @@ export const useIndex = create<IndexState>((set, get) => ({
   error: null,
   revision: 0,
   tags: [],
-  duplicateSets: null,
+  duplicates: null,
   shell: null,
 
   refreshTags: async () => {
     try {
       set({ tags: await api.listTags() });
     } catch (e) {
-      set({ error: String(e) });
+      readFailed(e);
     }
   },
 
@@ -60,16 +68,17 @@ export const useIndex = create<IndexState>((set, get) => ({
   refresh: async () => {
     try {
       const overview = await api.getOverview();
-      set({ overview, scanning: overview.scanning || get().scanning });
+      set({ overview, scanning: overview.scanning });
     } catch (e) {
-      set({ error: String(e) });
+      readFailed(e);
     }
   },
 
   startScan: async () => {
     set({ error: null });
-    const started = await api.startScan();
-    if (started) set({ scanning: true, background: false, progress: null });
+    // If a scan is running already, another one follows it (see spawn_scan in Rust).
+    await api.startScan();
+    await get().refresh();
   },
 
   cancelScan: async () => {
@@ -113,6 +122,7 @@ export function wireIndexEvents() {
   });
   // Live changes from the file watcher: refresh counts and visible lists.
   events.onIndexChanged(() => useIndex.getState().touched());
+  events.onWatchChanged(refresh);
   events.onContentProgress((pending) =>
     useIndex.setState((s) =>
       s.overview ? { overview: { ...s.overview, contentPending: pending } } : {},

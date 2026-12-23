@@ -61,3 +61,8 @@ jobs:
       - name: Linux clipboard test
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --locked --manifest-path src-tauri/Cargo.toml copies_a_file_to_the_clipboard -- --ignored
+
+      # Lowers the system's real limit for a moment, so it runs by itself too.
+      - name: Linux watch limit test
+        if: runner.os == 'Linux'
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml notices_the_watch_limit -- --ignored

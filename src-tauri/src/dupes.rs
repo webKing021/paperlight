@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
+use crate::content::extract::is_cloud_only;
 use crate::db::files::{FileRow, FILE_COLUMNS};
 use crate::db::Db;
 use crate::error::AppResult;
@@ -155,6 +156,9 @@ fn hash_group(group: &[Candidate], mut step: impl FnMut(usize)) -> Vec<(&Candida
 }
 
 fn hash_file(path: &str, limit: Option<u64>) -> std::io::Result<[u8; 32]> {
+    if is_cloud_only(&std::fs::metadata(path)?) {
+        return Err(std::io::ErrorKind::Unsupported.into()); // would download it
+    }
     let file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     match limit {
