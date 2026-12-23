@@ -8,3 +8,6 @@ export const START_LABEL = IS_WINDOWS ? "Start with Windows" : "Start at login";
 export const MATCH_LABEL = IS_WINDOWS ? "Match Windows" : "Match system";
 /** The key between Ctrl and Alt. */
 export const SUPER_KEY = IS_WINDOWS ? "Win" : "Super";
+
+/** A hotkey the way this system's keyboards label it. */
+export const hotkeyLabel = (hotkey: string) => hotkey.replace("Super", SUPER_KEY);

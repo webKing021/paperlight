@@ -35,6 +35,8 @@ export interface Overview {
   scanning: boolean;
   /** Folders watched live, or null when not watching. */
   watching: number | null;
+  /** Linux ran out of folder watches: the folders left over are rescanned every 15 minutes. */
+  watchLimited: boolean;
   /** Documents whose text is still waiting to be read. */
   contentPending: number;
   /** Extensions the user chose not to index. */
@@ -84,6 +86,8 @@ export interface FileDetails {
 
 export interface Page {
   total: number;
+  /** There are more matches than `total`: a search only ranks so many. */
+  capped: boolean;
   offset: number;
   items: FileRow[];
 }
@@ -193,7 +197,6 @@ export const api = {
   removeRoot: (id: number) => invoke<void>("remove_root", { id }),
   setRootEnabled: (id: number, enabled: boolean) =>
     invoke<void>("set_root_enabled", { id, enabled }),
-  listExclusions: () => invoke<string[]>("list_exclusions"),
   /** Resolves to the number of documents the exclusion removed from the index. */
   addExclusion: (pattern: string) => invoke<number>("add_exclusion", { pattern }),
   removeExclusion: (pattern: string) => invoke<void>("remove_exclusion", { pattern }),
@@ -243,6 +246,8 @@ export const events = {
     listen<{ pending: number }>("content-progress", (e) => cb(e.payload.pending)),
   onDupesProgress: (cb: (p: DupProgress) => void): Promise<UnlistenFn> =>
     listen<DupProgress>("dupes-progress", (e) => cb(e.payload)),
+  /** Live watching started, or started or stopped covering every folder. */
+  onWatchChanged: (cb: () => void): Promise<UnlistenFn> => listen("watch-changed", () => cb()),
   onScanError: (cb: (message: string) => void): Promise<UnlistenFn> =>
     listen<string>("scan-error", (e) => cb(e.payload)),
 };

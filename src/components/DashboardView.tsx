@@ -3,10 +3,10 @@ import { Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type FormatInfo, type KindUsage, type SortKey } from "../lib/api";
 import { enabledKinds, type FileKind } from "../lib/fileKinds";
-import { formatSize } from "../lib/format";
+import { formatSize, plural } from "../lib/format";
 import { useDebounced } from "../lib/useDebounced";
 import { useIndex } from "../stores";
-import { useUi } from "../stores/ui";
+import { nextSort, useUi } from "../stores/ui";
 import { FileIcon } from "./FileIcon";
 import { FileList, type Fetcher } from "./FileList";
 
@@ -40,7 +40,7 @@ export default function DashboardView() {
       if (cancelled) return;
       setUsage(insights.byKind);
       setFormats(list);
-    }, () => {});
+    }, (e) => useUi.getState().toast(String(e), "error"));
     return () => {
       cancelled = true;
     };
@@ -68,8 +68,7 @@ export default function DashboardView() {
     return { fetcher, key: JSON.stringify(["bucket", active, sort]), highlight: undefined };
   }, [active, sort, text]);
 
-  const onSort = (key: SortKey) =>
-    setSort(sort.key === key ? { key, ascending: !sort.ascending } : { key, ascending: key === "name" });
+  const onSort = (key: SortKey) => setSort(nextSort(sort, key));
 
   const total = usage.reduce((n, u) => n + u.count, 0);
   const size = usage.reduce((n, u) => n + u.size, 0);
@@ -81,7 +80,7 @@ export default function DashboardView() {
         <p className="mt-0.5 text-[13px] text-graphite">
           {usage.length === 0
             ? " "
-            : `${total.toLocaleString()} documents · ${formatSize(size)} on disk${roots ? ` · ${roots} ${roots === 1 ? "location" : "locations"}` : ""}`}
+            : `${plural(total, "document")} · ${formatSize(size)} on disk${roots ? ` · ${plural(roots, "location")}` : ""}`}
         </p>
       </div>
       <div
@@ -116,6 +115,7 @@ export default function DashboardView() {
             }
             highlight={list.highlight}
             autoSelect={!!text}
+            outdated={find.trim() !== text}
             sort={text ? undefined : sort}
             onSort={text ? undefined : onSort}
             toolbar={<BucketSearch value={find} onChange={setFind} name={inText(active)} />}
@@ -181,6 +181,7 @@ function BucketSearch({
       <Search className="size-3.5 shrink-0 text-pencil" strokeWidth={2} />
       <input
         ref={ref}
+        data-moves-list
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {

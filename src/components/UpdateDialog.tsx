@@ -63,6 +63,7 @@ export function UpdateDialog() {
   const asksPassword = useUpdates((s) => s.asksPassword);
   const [current, setCurrent] = useState("");
   const primary = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     getVersion().then(setCurrent, () => {});
@@ -70,10 +71,23 @@ export function UpdateDialog() {
 
   const visible = open && "version" in status;
   const installing = status.state === "installing";
+  const busy = status.state === "downloading" || installing;
+
+  // The focus comes into the dialog, stays there when its buttons change, and goes back after.
+  useEffect(() => {
+    if (!visible) return;
+    const before = document.activeElement;
+    return () => {
+      // The app behind is only reachable again once this has been drawn.
+      requestAnimationFrame(() => before instanceof HTMLElement && before.focus());
+    };
+  }, [visible]);
+  useEffect(() => {
+    if (visible) (primary.current ?? panel.current)?.focus();
+  }, [visible, busy]);
 
   useEffect(() => {
     if (!visible) return;
-    primary.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !installing) close();
     };
@@ -83,16 +97,17 @@ export function UpdateDialog() {
 
   if (!visible) return null;
 
-  const busy = status.state === "downloading" || installing;
   const progress = updateProgress(status);
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-6 animate-fade">
       <div
+        ref={panel}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="update-title"
-        className="flex max-h-full w-[500px] flex-col overflow-hidden rounded-xl border border-line-strong bg-sheet shadow-pop animate-rise"
+        className="flex max-h-full w-[500px] flex-col overflow-hidden rounded-xl border border-line-strong bg-sheet shadow-pop outline-none animate-rise"
       >
         <div className="min-h-0 overflow-y-auto px-7 pb-6 pt-7">
           <div className="flex items-center gap-4">

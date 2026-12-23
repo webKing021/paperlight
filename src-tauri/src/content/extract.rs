@@ -4,12 +4,13 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
-use calamine::{open_workbook_auto_from_rs, Reader as _};
+use calamine::{open_workbook_auto_from_rs, Data, Reader as _, Sheets};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-/// Files larger than this are not opened at all.
-pub const MAX_FILE_BYTES: u64 = 40 * 1024 * 1024;
+/// PDFs and spreadsheets larger than this are not read: their readers need the whole file in
+/// memory. The others read just the parts with text, however many pictures come with them.
+const MAX_WHOLE_FILE_BYTES: u64 = 40 * 1024 * 1024;
 /// At most this many characters of text are kept per document.
 pub const MAX_TEXT_CHARS: usize = 200_000;
 
@@ -18,6 +19,8 @@ pub enum Extracted {
     Text(String),
     /// Format we don't read (e.g. legacy binary .doc) or file too large.
     Unsupported,
+    /// The file can't be opened right now, or reading it would download it from the cloud.
+    Unreachable,
 }
 
 /// True for formats whose text Paperlight can read (the rest are found by name only).
@@ -46,9 +49,18 @@ pub fn reads_text(ext: &str) -> bool {
 }
 
 pub fn extract(path: &Path, ext: &str) -> Result<Extracted, String> {
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > MAX_FILE_BYTES {
+    if !reads_text(ext) {
         return Ok(Extracted::Unsupported);
+    }
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(Extracted::Unreachable);
+    };
+    let whole = matches!(ext, "pdf" | "xlsx" | "xlsm" | "xlsb" | "xls" | "ods");
+    if whole && metadata.len() > MAX_WHOLE_FILE_BYTES {
+        return Ok(Extracted::Unsupported);
+    }
+    if is_cloud_only(&metadata) || File::open(path).is_err() {
+        return Ok(Extracted::Unreachable);
     }
     let mut text = Collector::default();
     match ext {
@@ -64,6 +76,22 @@ pub fn extract(path: &Path, ext: &str) -> Result<Extracted, String> {
         _ => return Ok(Extracted::Unsupported),
     }
     Ok(Extracted::Text(text.finish()))
+}
+
+/// True for a file that OneDrive and the like list on disk but keep online: reading it makes
+/// Windows download it, which nobody asked for.
+#[cfg(windows)]
+pub fn is_cloud_only(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    metadata.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_cloud_only(_: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Accumulates text with collapsed whitespace, stopping at [`MAX_TEXT_CHARS`].
@@ -231,23 +259,41 @@ fn spreadsheet(path: &Path, text: &mut Collector) -> Result<(), String> {
         }
         text.push(&name);
         text.space();
-        let Ok(range) = book.worksheet_range(&name) else {
-            continue;
-        };
-        for row in range.rows() {
-            for cell in row {
-                let value = cell.to_string();
-                if !value.is_empty() {
-                    text.push(&value);
-                    text.space();
+        // The common formats are read cell by cell. A whole sheet at once would take memory for
+        // every empty cell up to the last one, and that may be a stray one far away.
+        macro_rules! cell_by_cell {
+            ($book:expr) => {
+                if let Ok(mut cells) = $book.worksheet_cells_reader(&name) {
+                    while let (false, Ok(Some(cell))) = (text.full(), cells.next_cell()) {
+                        push_cell(&Data::from(cell.get_value().clone()), text);
+                    }
                 }
-            }
-            if text.full() {
-                break;
+            };
+        }
+        match &mut book {
+            Sheets::Xlsx(book) => cell_by_cell!(book),
+            Sheets::Xlsb(book) => cell_by_cell!(book),
+            _ => {
+                if let Ok(range) = book.worksheet_range(&name) {
+                    for cell in range.rows().flatten() {
+                        if text.full() {
+                            break;
+                        }
+                        push_cell(cell, text);
+                    }
+                }
             }
         }
     }
     Ok(())
+}
+
+fn push_cell(cell: &Data, text: &mut Collector) {
+    let value = cell.to_string();
+    if !value.is_empty() {
+        text.push(&value);
+        text.space();
+    }
 }
 
 fn plain(path: &Path, text: &mut Collector) -> Result<(), String> {
@@ -257,8 +303,54 @@ fn plain(path: &Path, text: &mut Collector) -> Result<(), String> {
         .take((MAX_TEXT_CHARS * 4) as u64)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    text.push(&String::from_utf8_lossy(&bytes));
+    text.push(&decode(&bytes));
     Ok(())
+}
+
+/// Plain text in whatever encoding it was saved: UTF-8, UTF-16 with its byte-order mark
+/// (Notepad, Excel's "Unicode Text"), or else the Windows encoding older programs use.
+fn decode(bytes: &[u8]) -> String {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| unit(*b)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => return utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => return utf16(rest, u16::from_be_bytes),
+        _ => {}
+    }
+    // A damaged byte, or a last character cut in two by the size limit, doesn't make a file any
+    // less UTF-8: other encodings hardly ever form a valid UTF-8 character by accident.
+    let (mut valid, mut invalid) = (0, 0);
+    for chunk in bytes.utf8_chunks() {
+        valid += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+        invalid += usize::from(!chunk.invalid().is_empty());
+    }
+    if invalid == 0 || valid > invalid {
+        bytes.utf8_chunks().map(|chunk| chunk.valid()).collect()
+    } else {
+        bytes.iter().map(|b| cp1252(*b)).collect()
+    }
+}
+
+/// A character of Windows-1252: Latin-1, but with quotes, dashes and the like at 0x80–0x9F.
+fn cp1252(byte: u8) -> char {
+    const FROM_80: [char; 32] = [
+        '€', ' ', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', ' ', 'Ž', ' ', ' ', '‘',
+        '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', ' ', 'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9F => FROM_80[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
+
+/// Turns collected UTF-16 units into text; a character may take two of them.
+fn flush_units(units: &mut Vec<u16>, text: &mut String) {
+    if !units.is_empty() {
+        text.push_str(&String::from_utf16_lossy(units));
+        units.clear();
+    }
 }
 
 /// Minimal RTF reader: drops control words and destination groups, keeps visible text.
@@ -273,10 +365,17 @@ fn rtf(path: &Path, text: &mut Collector) -> Result<(), String> {
     let mut depth = 0usize;
     let mut i = 0;
     let mut plain = String::new();
+    // \uN is a UTF-16 unit, followed by `fallback` characters for readers that don't know it.
+    let mut units: Vec<u16> = Vec::new();
+    let mut fallback = 1usize;
+    let mut outer_fallbacks: Vec<usize> = Vec::new(); // \ucN holds until its group ends
+    let mut to_skip = 0usize;
     while i < bytes.len() && !text.full() {
         match bytes[i] {
             b'{' => {
                 depth += 1;
+                outer_fallbacks.push(fallback);
+                to_skip = 0;
                 if bytes.get(i + 1..i + 3) == Some(b"\\*") && depth_skip.is_none() {
                     depth_skip = Some(depth);
                 }
@@ -287,6 +386,8 @@ fn rtf(path: &Path, text: &mut Collector) -> Result<(), String> {
                     depth_skip = None;
                 }
                 depth = depth.saturating_sub(1);
+                fallback = outer_fallbacks.pop().unwrap_or(1);
+                to_skip = 0;
                 i += 1;
             }
             b'\\' => {
@@ -298,8 +399,11 @@ fn rtf(path: &Path, text: &mut Collector) -> Result<(), String> {
                             .get(i + 1..i + 3)
                             .and_then(|h| std::str::from_utf8(h).ok());
                         if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                            if depth_skip.is_none() {
-                                plain.push(b as char);
+                            if to_skip > 0 {
+                                to_skip -= 1;
+                            } else if depth_skip.is_none() {
+                                flush_units(&mut units, &mut plain);
+                                plain.push(cp1252(b));
                             }
                         }
                         i += 3;
@@ -310,8 +414,25 @@ fn rtf(path: &Path, text: &mut Collector) -> Result<(), String> {
                             i += 1;
                         }
                         let word = &bytes[start..i];
-                        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
+                        let number = i;
+                        if bytes.get(i) == Some(&b'-') {
                             i += 1;
+                        }
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        let number = std::str::from_utf8(&bytes[number..i])
+                            .ok()
+                            .and_then(|n| n.parse::<i32>().ok());
+                        match (word, number) {
+                            (b"u", Some(unit)) => {
+                                if depth_skip.is_none() {
+                                    units.push(unit as u16); // written as a signed number
+                                }
+                                to_skip = fallback;
+                            }
+                            (b"uc", Some(n)) => fallback = usize::try_from(n).unwrap_or(1),
+                            _ => {}
                         }
                         if i < bytes.len() && bytes[i] == b' ' {
                             i += 1;
@@ -324,11 +445,15 @@ fn rtf(path: &Path, text: &mut Collector) -> Result<(), String> {
                             depth_skip = Some(depth);
                         }
                         if matches!(word, b"par" | b"line" | b"tab" | b"cell" | b"row") {
+                            flush_units(&mut units, &mut plain);
                             plain.push(' ');
                         }
                     }
                     Some(&c) => {
-                        if depth_skip.is_none() && matches!(c, b'\\' | b'{' | b'}') {
+                        if to_skip > 0 {
+                            to_skip -= 1;
+                        } else if depth_skip.is_none() && matches!(c, b'\\' | b'{' | b'}') {
+                            flush_units(&mut units, &mut plain);
                             plain.push(c as char);
                         }
                         i += 1;
@@ -338,8 +463,11 @@ fn rtf(path: &Path, text: &mut Collector) -> Result<(), String> {
             }
             b'\r' | b'\n' => i += 1,
             c => {
-                if depth_skip.is_none() {
-                    plain.push(c as char);
+                if to_skip > 0 {
+                    to_skip -= 1;
+                } else if depth_skip.is_none() {
+                    flush_units(&mut units, &mut plain);
+                    plain.push(cp1252(c));
                 }
                 i += 1;
             }
@@ -349,6 +477,7 @@ fn rtf(path: &Path, text: &mut Collector) -> Result<(), String> {
             plain.clear();
         }
     }
+    flush_units(&mut units, &mut plain);
     text.push(&plain);
     Ok(())
 }
@@ -372,7 +501,7 @@ mod tests {
     fn text_of(path: &Path, ext: &str) -> String {
         match extract(path, ext).unwrap() {
             Extracted::Text(t) => t,
-            Extracted::Unsupported => panic!("unsupported"),
+            other => panic!("no text: {other:?}"),
         }
     }
 
@@ -420,6 +549,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text_of(&p, "rtf"), "Hello world Café");
+    }
+
+    #[test]
+    fn reads_rtf_in_other_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.rtf");
+        for (body, expected) in [
+            (
+                r"{\rtf1\uc1 \u1055?\u1088?\u1080? \'93quoted\'94 \u-10179?\u-8704?!}",
+                "При “quoted” \u{1F600}!",
+            ),
+            (r"{\rtf1 2019\u8211-2020}", "2019–2020"),
+            (r"{\rtf1 {\uc2\u20013\'d6\'d0}\u233?x}", "中éx"),
+            (r"{\rtf1 {\u8220}text\u233\{s}", "“textés"),
+        ] {
+            std::fs::write(&p, body).unwrap();
+            assert_eq!(text_of(&p, "rtf"), expected);
+        }
+    }
+
+    #[test]
+    fn reads_plain_text_in_any_common_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.csv");
+        let mut le = vec![0xFF, 0xFE];
+        le.extend("Café total".encode_utf16().flat_map(u16::to_le_bytes));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend("Café total".encode_utf16().flat_map(u16::to_be_bytes));
+        for bytes in [le, be, "Café total".into(), b"Caf\xE9 total".to_vec()] {
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(text_of(&p, "csv"), "Café total");
+        }
+        assert_eq!(decode(b"price: 5 \x80"), "price: 5 €");
+        assert_eq!(decode(b"at the Caf\xE9"), "at the Café");
+        // One damaged byte, and a last character cut in two.
+        assert_eq!(decode(b"\xC3\xA9t\xC3\xA9 \xA0\xC3\xA0 \xC3"), "été à ");
+    }
+
+    #[test]
+    fn a_stray_cell_far_away_costs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.xlsx");
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        write_zip(
+            &p,
+            &[
+                (
+                    "_rels/.rels",
+                    &format!(
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "xl/workbook.xml",
+                    &format!(
+                        r#"<workbook xmlns="{main}" xmlns:r="{rel}"><sheets><sheet name="Budget" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+                    ),
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    &format!(
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    &format!(
+                        r#"<worksheet xmlns="{main}"><sheetData><row r="1"><c r="A1"><v>42.5</v></c></row><row r="1048576"><c r="XFD1048576" t="inlineStr"><is><t>stray</t></is></c></row></sheetData></worksheet>"#
+                    ),
+                ),
+            ],
+        );
+        assert_eq!(text_of(&p, "xlsx"), "Budget 42.5 stray");
+    }
+
+    #[test]
+    fn pictures_do_not_keep_a_presentation_from_being_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.pptx");
+        let mut zip = zip::ZipWriter::new(File::create(&p).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("ppt/media/image1.png", stored).unwrap();
+        let picture = vec![0; MAX_WHOLE_FILE_BYTES as usize + 1];
+        zip.write_all(&picture).unwrap();
+        zip.start_file("ppt/slides/slide1.xml", stored).unwrap();
+        zip.write_all(b"<p><t>Roadmap</t></p>").unwrap();
+        zip.finish().unwrap();
+        assert_eq!(text_of(&p, "pptx"), "Roadmap");
     }
 
     #[test]

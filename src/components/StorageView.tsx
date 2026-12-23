@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { api, type StorageInsights } from "../lib/api";
 import { FILE_KINDS } from "../lib/fileKinds";
-import { formatSize } from "../lib/format";
+import { formatSize, plural } from "../lib/format";
 import { useIndex } from "../stores";
+import { useUi } from "../stores/ui";
 import { DocRow, PageHeader, SectionLabel } from "./DocRow";
 import { FileIcon } from "./FileIcon";
 
@@ -12,7 +13,10 @@ export default function StorageView() {
 
   useEffect(() => {
     let cancelled = false;
-    api.storageInsights().then((d) => !cancelled && setData(d), () => {});
+    api.storageInsights().then(
+      (d) => !cancelled && setData(d),
+      (e) => useUi.getState().toast(String(e), "error"),
+    );
     return () => {
       cancelled = true;
     };
@@ -50,7 +54,7 @@ export default function StorageView() {
                 {info?.label ?? k.kind}
               </span>
               <span className="text-right text-[12.5px] tabular-nums text-graphite">
-                {k.count.toLocaleString()} docs
+                {plural(k.count, "doc")}
               </span>
               <span className="text-right text-[12.5px] tabular-nums text-graphite">{formatSize(k.size)}</span>
               <span className="h-1.5 overflow-hidden rounded-full bg-paper-2">

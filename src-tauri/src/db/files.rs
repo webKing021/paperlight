@@ -1,6 +1,7 @@
 //! The `files` table: change-only writes from scans, stats and paged listing.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use rusqlite::{
     params, params_from_iter, types::Value, Connection, OptionalExtension, Row, Transaction,
@@ -27,6 +28,7 @@ pub struct FileRecord {
 #[derive(Debug, Clone)]
 pub struct Known {
     pub id: i64,
+    pub path: String,
     pub name: String,
     pub size: i64,
     pub modified_at: Option<i64>,
@@ -43,10 +45,12 @@ pub fn snapshot(conn: &Connection, root_id: i64) -> AppResult<HashMap<String, Kn
     let mut stmt =
         conn.prepare("SELECT id, path, name, size, modified_at FROM files WHERE root_id = ?1")?;
     let rows = stmt.query_map([root_id], |r| {
+        let path: String = r.get(1)?;
         Ok((
-            r.get::<_, String>(1)?.to_lowercase(),
+            path.to_lowercase(),
             Known {
                 id: r.get(0)?,
+                path,
                 name: r.get(2)?,
                 size: r.get(3)?,
                 modified_at: r.get(4)?,
@@ -191,8 +195,92 @@ pub fn delete_ids(conn: &Connection, ids: &[i64]) -> AppResult<usize> {
     Ok(removed)
 }
 
-/// Drops rows that belong to no root any more (their root was removed or replaced and the
-/// file was not found again by the following scan).
+/// True while a row is still where `known` saw it. The live watcher keeps working during a
+/// scan: a document it moved meanwhile is not gone from its old place, it is somewhere else.
+pub fn is_still_there(conn: &Connection, known: &Known) -> AppResult<bool> {
+    let mut stmt = conn.prepare_cached("SELECT 1 FROM files WHERE id = ?1 AND path = ?2")?;
+    Ok(stmt.exists(params![known.id, known.path])?)
+}
+
+/// A document with a favourite or tags.
+const IS_MARKED: &str =
+    "(is_favourite = 1 OR EXISTS (SELECT 1 FROM file_tags WHERE file_id = files.id))";
+
+/// True for a document the user did something with: what must not be lost.
+pub fn has_history(conn: &Connection, id: i64) -> AppResult<bool> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT 1 FROM files WHERE id = ?1 AND (last_opened_at IS NOT NULL OR {IS_MARKED})"
+    ))?;
+    Ok(stmt.exists([id])?)
+}
+
+/// What a document that is gone must have in common with one that was found, besides size, date
+/// and format, to be taken for the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alike {
+    /// Name and the name of the folder: a folder above was renamed or moved.
+    NameAndFolder,
+    /// Name: it was moved.
+    Name,
+    /// Nothing else: it was renamed.
+    Date,
+}
+
+/// Looks for a document that is gone from its place among those found since `since`: same size,
+/// date and format, which a rename or a move leaves as they are. If exactly one fits, the old
+/// row (with its favourite, tags and history) takes the new one's place. One that was given a
+/// favourite or tags of its own since is left alone.
+pub fn follow_move(tx: &Transaction, gone: &Known, alike: Alike, since: i64) -> AppResult<bool> {
+    let folder = |path: &str| {
+        let folder = Path::new(path).parent().and_then(Path::file_name);
+        folder.map(|f| f.to_string_lossy().to_lowercase())
+    };
+    let fits: Vec<i64> = {
+        let mut stmt = tx.prepare_cached(&format!(
+            "SELECT id, name, path FROM files
+             WHERE size = ?1 AND modified_at = ?2 AND first_seen_at >= ?3 AND id <> ?4
+               AND ext = (SELECT ext FROM files WHERE id = ?4) AND NOT {IS_MARKED}"
+        ))?;
+        let rows = stmt.query_map(params![gone.size, gone.modified_at, since, gone.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        let found: Vec<(i64, String, String)> = rows.collect::<Result<_, _>>()?;
+        let same_name = |name: &str| name.to_lowercase() == gone.name.to_lowercase();
+        found
+            .into_iter()
+            .filter(|(_, name, path)| match alike {
+                Alike::NameAndFolder => same_name(name) && folder(path) == folder(&gone.path),
+                Alike::Name => same_name(name),
+                Alike::Date => true,
+            })
+            // Found by a scan that was stopped, it may have moved on since.
+            .filter(|(_, _, path)| Path::new(path).is_file())
+            .map(|(id, ..)| id)
+            .collect()
+    };
+    let [found] = fits[..] else {
+        return Ok(false);
+    };
+    let mut new: Vec<Value> = tx.query_row(
+        "SELECT path, name, dir, root_id, created_at, open_count, COALESCE(last_opened_at, 0)
+         FROM files WHERE id = ?1",
+        [found],
+        |r| (0..7).map(|i| r.get(i)).collect(),
+    )?;
+    delete_ids(tx, &[found])?; // first, because no two rows can have the same path
+    new.push(gone.id.into());
+    tx.execute(
+        "UPDATE files SET path = ?1, name = ?2, dir = ?3, root_id = ?4, created_at = ?5,
+                open_count = open_count + ?6,
+                last_opened_at = NULLIF(MAX(COALESCE(last_opened_at, 0), ?7), 0)
+         WHERE id = ?8",
+        params_from_iter(new),
+    )?;
+    Ok(true)
+}
+
+/// Drops rows that belong to no root (left by versions before 1.2.5 when a location was
+/// replaced by a folder above it, and not found again since).
 pub fn remove_orphans(conn: &Connection) -> AppResult<usize> {
     Ok(conn.execute("DELETE FROM files WHERE root_id IS NULL", [])?)
 }
@@ -380,6 +468,8 @@ pub fn attach_tags(conn: &Connection, rows: &mut [FileRow]) -> AppResult<()> {
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     pub total: i64,
+    /// There are more matches than `total`: a search only ranks so many.
+    pub capped: bool,
     pub offset: i64,
     pub items: Vec<FileRow>,
 }
@@ -413,6 +503,7 @@ pub fn list_files(conn: &Connection, q: &ListQuery) -> AppResult<Page> {
 
     Ok(Page {
         total,
+        capped: false,
         offset,
         items,
     })
@@ -506,7 +597,8 @@ pub struct Details {
     pub file: FileRow,
     /// The start of the document's text, if it has been read.
     pub excerpt: Option<String>,
-    /// 0 = waiting to be read, 1 = read, 2 = not readable format / too large, 3 = failed.
+    /// 0 = waiting to be read, 1 = read, 2 = not readable format / too large, 3 = failed,
+    /// 4 = could not be opened for now.
     pub text_status: i64,
 }
 

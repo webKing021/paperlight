@@ -136,6 +136,34 @@ const MIGRATIONS: &[&str] = &[
         DELETE FROM doc_text WHERE id = old.id;
     END;
     "#,
+    // v6: indexes that fit how they are used (the next documents to read, newest first; count and
+    // size per kind), and text left behind by documents that left the index while being read
+    r#"
+    DROP INDEX files_content_pending;
+    CREATE INDEX files_content_pending ON files(modified_at DESC) WHERE content_status = 0;
+    DROP INDEX files_kind;
+    CREATE INDEX files_kind ON files(kind, size);
+
+    INSERT INTO content_fts (content_fts, rowid, body)
+        SELECT 'delete', id, pl_unzip(z) FROM doc_text WHERE id NOT IN (SELECT id FROM files);
+    DELETE FROM doc_text WHERE id NOT IN (SELECT id FROM files);
+
+    -- Read again: other encodings than UTF-8 came out garbled before.
+    UPDATE files SET content_status = 0 WHERE ext IN ('csv', 'txt', 'md', 'rtf');
+    -- Read at last: only PDFs and spreadsheets have a size limit now.
+    UPDATE files SET content_status = 0
+     WHERE content_status = 2 AND size > 41943040
+       AND ext IN ('docx', 'docm', 'dotx', 'pptx', 'pptm', 'ppsx', 'odt', 'odp');
+
+    -- Names and folders match with and without accents, like the text inside always did.
+    DROP TABLE files_fts;
+    CREATE VIRTUAL TABLE files_fts USING fts5(
+        name, dir,
+        content = 'files', content_rowid = 'id',
+        tokenize = 'trigram remove_diacritics 1'
+    );
+    INSERT INTO files_fts (files_fts) VALUES ('rebuild');
+    "#,
 ];
 
 /// Brings the schema up to date. Returns `true` if anything was migrated.

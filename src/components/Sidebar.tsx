@@ -110,7 +110,7 @@ export function Sidebar() {
   const stats = useIndex((s) => s.overview?.stats);
   const tags = useIndex((s) => s.tags);
   // Never counted just for this: it appears once the Duplicates view has done its check.
-  const duplicateSets = useIndex((s) => s.duplicateSets) ?? 0;
+  const duplicateSets = useIndex((s) => s.duplicates?.length ?? 0);
   const disabledFormats = useIndex((s) => s.overview?.disabledFormats);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
@@ -373,10 +373,14 @@ function TagEditor({ tag, onDone }: { tag: Tag; onDone: () => void }) {
   };
 
   const remove = async () => {
-    await api.deleteTag(tag.id);
-    if (view.type === "tag" && view.id === tag.id) setView({ type: "all" });
-    touched();
-    onDone();
+    try {
+      await api.deleteTag(tag.id);
+      if (view.type === "tag" && view.id === tag.id) setView({ type: "all" });
+      touched();
+      onDone();
+    } catch (e) {
+      toast(String(e), "error");
+    }
   };
 
   const small = "rounded-md px-2 py-1 text-[12px]";

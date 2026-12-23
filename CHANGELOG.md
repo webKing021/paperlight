@@ -3,7 +3,7 @@
 All notable changes to Paperlight are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.2.5] - 2026-12-23
 
 ### Added
 - **Linux updates itself.** When a new version is out, **Update now** downloads and installs it
@@ -14,8 +14,55 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   ready to paste into a folder or an email.
 - The sidebar shows how many sets of duplicates were found, once you have opened Duplicates.
 
+### Fixed
+- **Linux: folders are no longer missed in silence.** Linux limits how many folders a program
+  can watch. When that limit is reached, Paperlight now checks the remaining folders every
+  15 minutes, says so in the status bar, and shows in Settings → Locations how to raise it.
+- Linux: skipped folders such as `node_modules` and `.git` no longer use up that limit when
+  they lie deep inside a project, so it is reached much later or not at all.
+- **Favourites, tags and history are safer.** They could be lost when a folder could not be read
+  during a scan, a drive was not mounted, a folder above a location was added while scanning, or
+  a folder was renamed or moved at the wrong moment. All of these now keep them.
+- Documents renamed or moved while Paperlight was closed keep their favourite, tags and history.
+- A damaged index no longer keeps Paperlight from starting: it is set aside, a new one is started,
+  and a message says so. Other problems at the start are shown too instead of nothing at all.
+- An .xlsx or .xlsb file with a stray cell far away from the others no longer takes a lot of memory.
+- Windows: documents in a deleted folder with a name like `site.old` leave the list at once.
+- A folder you chose yourself is indexed whatever its name (`.notes`, for example).
+- A document that was locked or on an unplugged drive is read again later. Before, the words
+  inside it stayed unsearchable.
+- OneDrive files that are only online are no longer downloaded just to read their text or to look
+  for duplicates.
+- Text files saved as UTF-16 or in an older Windows encoding, and RTF documents in scripts such
+  as Cyrillic or Hindi, can be searched.
+- Text deleted from the index while it was being read is really gone.
+- Pressing Enter right after typing opens the best match for what was typed, never a result of
+  the search before.
+- Keyboard: Enter presses the button that has the focus instead of opening the selected document,
+  and the selection stays on its document when the list changes.
+- The pages in the sidebar open while there is text in the search box.
+- Small grey text is easier to read, in the light and the dark theme.
+- After an update Paperlight opens its window even if it had been started in the tray.
+- Choices in File formats are not lost when the index changes before you press Apply.
+- "Not now" in the update window is respected when you reopen Paperlight from the tray.
+- Linux: new installations also skip `/etc`, `/opt`, `/root`, `/bin`, `/lib` and Conda's
+  program folders. (Your own list in Settings → Excluded folders is left as it is.)
+
+### Changed
+- **Better search order.** Whole words come before parts of words ("tax" finds "Income Tax"
+  before "Taxi receipt"), `_` and `-` count as spaces, an exact name is always found, and typos
+  are also forgiven in plurals. Short words and symbols ("type 2 diabetes", "salt & pepper") no
+  longer switch off the search inside documents.
+- **Accents don't matter in names any more:** "resume" finds "Résumé.pdf", and the other way round.
+- The text of large PowerPoint, Word and text files is read too. Only PDFs and spreadsheets over
+  40 MB are still found by name alone.
+- Faster with large collections: searches that mix long and short words, reading text for the
+  first time, and refreshing the list. A slow drive no longer freezes the window.
+
 ### Security
 - Updated the library that reads JSON to a version without known security issues.
+- Paperlight's windows can only ever show Paperlight's own pages, and those pages have fewer
+  permissions.
 
 ## [1.2.4] - 2026-12-04
 

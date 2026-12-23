@@ -27,25 +27,38 @@ export function QuickSearch() {
   const [idle, setIdle] = useState<"opened" | "changed" | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const load = useCallback(async (q: string) => {
+  /** Counts requests, so a slow answer never replaces a newer one. */
+  const request = useRef(0);
+  /** The query an Enter is waiting for, pressed before its results came. */
+  const waiting = useRef<string | null>(null);
+  /** The query `rows` belong to. */
+  const [shown, setShown] = useState<string | null>(null);
+
+  const load = useCallback(async (q: string): Promise<FileRow[]> => {
+    const id = ++request.current;
     try {
+      let from: typeof idle = null;
+      let items: FileRow[];
       if (q) {
-        const page = await api.searchFiles({ text: q, limit: LIMIT });
-        setRows(page.items);
-        setIdle(null);
+        items = (await api.searchFiles({ text: q, limit: LIMIT })).items;
       } else {
-        const opened = await api.listFiles({ opened: true, sort: "opened", limit: LIMIT });
-        if (opened.total > 0) {
-          setRows(opened.items);
-          setIdle("opened");
-        } else {
-          setRows((await api.listFiles({ sort: "modified", limit: LIMIT })).items);
-          setIdle("changed");
+        from = "opened";
+        items = (await api.listFiles({ opened: true, sort: "opened", limit: LIMIT })).items;
+        if (items.length === 0) {
+          from = "changed";
+          items = (await api.listFiles({ sort: "modified", limit: LIMIT })).items;
         }
       }
-      setSelected(0);
+      if (id === request.current) {
+        setRows(items);
+        setIdle(from);
+        setShown(q);
+        setSelected(0);
+      }
+      return items;
     } catch (e) {
-      setError(String(e));
+      if (id === request.current) setError(String(e));
+      return [];
     }
   }, []);
 
@@ -86,7 +99,8 @@ export function QuickSearch() {
     }
   };
 
-  const onKeyDown = (e: React.KeyboardEvent) => {
+  const onKeyDown = async (e: React.KeyboardEvent) => {
+    const reveal = e.ctrlKey;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       const step = e.key === "ArrowDown" ? 1 : -1;
@@ -98,8 +112,17 @@ export function QuickSearch() {
         api.hideQuick();
         return;
       }
-      const row = rows[selected];
-      if (row) run(row, e.ctrlKey);
+      // Typed faster than the results came: wait for them, never open what was listed before.
+      const q = text.trim();
+      let row = rows[selected];
+      if (q !== shown) {
+        if (waiting.current === q) return;
+        waiting.current = q;
+        [row] = await load(q);
+        if (waiting.current === q) waiting.current = null;
+        if (inputRef.current?.value.trim() !== q) return; // changed or cleared meanwhile
+      }
+      if (row) run(row, reveal);
     } else if (e.key === "Escape") {
       e.preventDefault();
       if (text) setText("");
@@ -119,7 +142,10 @@ export function QuickSearch() {
             ref={inputRef}
             autoFocus
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              setError(null);
+              setText(e.target.value);
+            }}
             onKeyDown={onKeyDown}
             placeholder="Find any document…"
             spellCheck={false}

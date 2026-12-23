@@ -120,12 +120,19 @@ impl Drop for ScanGuard<'_> {
     }
 }
 
-/// Starts a sync on a background thread. Returns `false` if one is already running.
+/// Starts a sync on a background thread. Returns `false` if one is already running. That one
+/// may have started before the user changed locations, exclusions or formats, so a scan the
+/// user asked for then runs as soon as it ends.
 pub fn spawn_scan(app: AppHandle, mode: ScanMode) -> bool {
     let state = app.state::<AppState>();
+    // Asked for before `scanning` is tested, so a scan ending right now can't miss it.
+    if mode == ScanMode::Foreground {
+        state.scan_again.store(true, Ordering::SeqCst);
+    }
     if state.scanning.swap(true, Ordering::SeqCst) {
         return false;
     }
+    state.scan_again.store(false, Ordering::SeqCst);
     state.cancel.store(false, Ordering::SeqCst);
 
     let handle = app.clone();
@@ -154,6 +161,9 @@ pub fn spawn_scan(app: AppHandle, mode: ScanMode) -> bool {
                 Err(e) => {
                     let _ = app.emit("scan-error", e.to_string());
                 }
+            }
+            if state.scan_again.load(Ordering::SeqCst) {
+                spawn_scan(app.clone(), ScanMode::Foreground);
             }
         });
     if spawned.is_err() {

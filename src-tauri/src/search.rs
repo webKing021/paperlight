@@ -1,12 +1,12 @@
 //! Ranked, typo-tolerant search over document names and folders.
 //!
 //! 1. **Exact stage**: every query term must appear in the name or folder. Terms of 3+ chars
-//!    use the FTS5 trigram index; shorter terms fall back to `LIKE` (cheap at this scale).
+//!    use the FTS5 trigram index; shorter ones are checked with `LIKE` on what those leave.
 //! 2. **Fuzzy stage** (only when the exact stage finds little): names sharing enough trigrams
 //!    with the query, so "invocie" still finds "Invoice".
 //!
 //! Candidates are then scored in Rust: where the match is (name ≫ folder), how well it matches
-//! (whole name, prefix, word start), plus small boosts for recent, favourite and often-opened
+//! (whole name, prefix, whole word, word start), plus small boosts for recent, favourite and often-opened
 //! files.
 
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use crate::db::files::{attach_tags, FileRow, Page, ViewFilter, FILE_COLUMNS};
 use crate::db::now_ms;
+use crate::db::text::fold;
 use crate::error::AppResult;
 
 const MAX_CANDIDATES: i64 = 2_000;
@@ -59,17 +60,22 @@ pub fn search(conn: &Connection, q: &SearchQuery) -> AppResult<Page> {
     if terms.is_empty() {
         return Ok(Page {
             total: 0,
+            capped: false,
             offset,
             items: Vec::new(),
         });
     }
 
+    let folded: Vec<String> = terms.iter().map(|t| fold(t)).collect();
+
     let (filter_sql, filter_args) = q.filter.to_sql();
     let now = now_ms();
     let mut results: HashMap<i64, Scored> = HashMap::new();
 
-    for row in exact_candidates(conn, &terms, &filter_sql, &filter_args)? {
-        if let Some(score) = exact_score(&row, &terms) {
+    let candidates = exact_candidates(conn, &terms, &filter_sql, &filter_args)?;
+    let mut capped = candidates.len() as i64 == MAX_CANDIDATES;
+    for row in candidates {
+        if let Some(score) = exact_score(&row, &folded) {
             let score = EXACT_BASE + score + boost(&row, now);
             results.insert(
                 row.id,
@@ -82,13 +88,11 @@ pub fn search(conn: &Connection, q: &SearchQuery) -> AppResult<Page> {
         }
     }
 
-    // Text inside documents (words of 2+ letters, prefix-matched: "invoic" finds "invoices").
-    let content_expr = terms
-        .iter()
-        .all(|t| t.chars().count() >= 2)
-        .then(|| content_expr(&terms));
+    // Text inside documents.
+    let content_expr = content_expr(&terms);
     if let Some(expr) = &content_expr {
         let hits = content_candidates(conn, expr, &filter_sql, &filter_args)?;
+        capped |= hits.len() as i64 == MAX_CONTENT;
         let n = hits.len().max(1) as f64;
         for (rank, row) in hits.into_iter().enumerate() {
             match results.get_mut(&row.id) {
@@ -111,15 +115,15 @@ pub fn search(conn: &Connection, q: &SearchQuery) -> AppResult<Page> {
         }
     }
 
-    let joined: String = terms.join(" ");
+    let joined: String = folded.join(" ");
     if results.len() < FUZZY_WHEN_FEWER_THAN && joined.chars().count() >= 4 {
         let query_grams = trigrams(&joined.replace(' ', ""));
         for row in fuzzy_candidates(conn, &query_grams, &filter_sql, &filter_args)? {
             if results.contains_key(&row.id) {
                 continue;
             }
-            let name = row.name.to_lowercase();
-            let fuzzy = match edit_match(&terms, &name) {
+            let name = fold(&row.name);
+            let fuzzy = match edit_match(&folded, &name, &fold(&row.dir)) {
                 Some(score) => score,
                 None => {
                     let sim = similarity(&query_grams, &name);
@@ -146,6 +150,8 @@ pub fn search(conn: &Connection, q: &SearchQuery) -> AppResult<Page> {
         b.score
             .total_cmp(&a.score)
             .then_with(|| b.row.modified_at.cmp(&a.row.modified_at))
+            // Copies tie on both. Without a fixed order they could swap between two pages.
+            .then_with(|| a.row.id.cmp(&b.row.id))
     });
     let total = ranked.len() as i64;
     let limit = q.limit.unwrap_or(200).clamp(1, 1000) as usize;
@@ -175,6 +181,7 @@ pub fn search(conn: &Connection, q: &SearchQuery) -> AppResult<Page> {
     attach_tags(conn, &mut items)?;
     Ok(Page {
         total,
+        capped,
         offset,
         items,
     })
@@ -186,44 +193,57 @@ fn exact_candidates(
     filter_sql: &str,
     filter_args: &[Value],
 ) -> AppResult<Vec<FileRow>> {
+    let (long, short): (Vec<&String>, Vec<&String>) =
+        terms.iter().partition(|t| fold(t).chars().count() >= 3);
     let mut args: Vec<Value> = Vec::new();
-    let sql = if terms.iter().all(|t| t.chars().count() >= 3) {
-        let expr = terms
-            .iter()
-            .map(|t| fts_phrase(t))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        args.push(Value::Text(expr));
-        format!(
-            "SELECT {FILE_COLUMNS} FROM files_fts JOIN files f ON f.id = files_fts.rowid
-             WHERE files_fts MATCH ?{filter_sql}
-             ORDER BY bm25(files_fts, 10.0, 1.0) LIMIT {MAX_CANDIDATES}"
-        )
+    let mut conds = Vec::new();
+    let (from, best_first) = if long.is_empty() {
+        ("files f", "f.modified_at DESC")
     } else {
-        let mut conds = Vec::new();
-        for t in terms {
-            conds.push("(f.name LIKE ? ESCAPE '\\' OR f.dir LIKE ? ESCAPE '\\')");
-            let pattern = format!("%{}%", like_escape(t));
-            args.push(Value::Text(pattern.clone()));
-            args.push(Value::Text(pattern));
-        }
-        format!(
-            "SELECT {FILE_COLUMNS} FROM files f WHERE {}{filter_sql}
-             ORDER BY f.modified_at DESC LIMIT {MAX_CANDIDATES}",
-            conds.join(" AND ")
+        let phrases: Vec<String> = long.iter().map(|t| fts_phrase(t)).collect();
+        conds.push("files_fts MATCH ?");
+        args.push(Value::Text(phrases.join(" AND ")));
+        (
+            "files_fts JOIN files f ON f.id = files_fts.rowid",
+            "bm25(files_fts, 10.0, 1.0)",
         )
     };
+    for t in short {
+        conds.push("(pl_fold(f.name) LIKE ? ESCAPE '\\' OR pl_fold(f.dir) LIKE ? ESCAPE '\\')");
+        let pattern = Value::Text(format!("%{}%", like_escape(&fold(t))));
+        args.extend([pattern.clone(), pattern]);
+    }
     args.extend_from_slice(filter_args);
+    // A document named exactly like the query must make the cut, however many others match.
+    args.push(Value::Text(format!("{}.%", like_escape(&terms.join(" ")))));
+    let sql = format!(
+        "SELECT {FILE_COLUMNS} FROM {from} WHERE {}{filter_sql}
+         ORDER BY f.name LIKE ? ESCAPE '\\' DESC, {best_first} LIMIT {MAX_CANDIDATES}",
+        conds.join(" AND ")
+    );
     query_rows(conn, &sql, &args)
 }
 
-/// FTS5 query matching documents whose text contains every term (as a word prefix).
-fn content_expr(terms: &[String]) -> String {
-    terms
+/// FTS5 query for documents whose text contains every term. Terms of 3+ characters match as the
+/// start of a word ("invoic" finds "invoices"), shorter ones as a whole word: nearly everything
+/// contains some word that starts with "re". Terms without a letter or digit ("-", "&") are
+/// left out, and `None` means there is nothing worth looking for.
+fn content_expr(terms: &[String]) -> Option<String> {
+    let words: Vec<&String> = terms
         .iter()
-        .map(|t| format!("{}*", fts_phrase(t)))
-        .collect::<Vec<_>>()
-        .join(" AND ")
+        .filter(|t| t.chars().any(char::is_alphanumeric))
+        .collect();
+    let enough = words.iter().any(|t| t.chars().count() >= 2);
+    enough.then(|| {
+        let phrases: Vec<String> = words
+            .iter()
+            .map(|t| {
+                let prefix = if t.chars().count() >= 3 { "*" } else { "" };
+                format!("{}{prefix}", fts_phrase(t))
+            })
+            .collect();
+        phrases.join(" AND ")
+    })
 }
 
 /// Documents whose text matches `expr`, best first. Ranking reads only the index, never the
@@ -299,21 +319,35 @@ fn query_rows(conn: &Connection, sql: &str, args: &[Value]) -> AppResult<Vec<Fil
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Relevance of an exact match, or `None` if some term is missing entirely.
+/// How well `needle` fits into `text` at its best occurrence, or `None` if it isn't there:
+/// whether it starts a word ("inv" in "March Invoice"), and whether it is a whole one.
+fn fit(text: &str, needle: &str) -> Option<(bool, bool)> {
+    let is_edge = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
+    text.match_indices(needle)
+        .map(|(at, found)| {
+            let starts = is_edge(text[..at].chars().next_back());
+            let ends = is_edge(text[at + found.len()..].chars().next());
+            (starts, starts && ends)
+        })
+        .max()
+}
+
+/// Names use `_`, `-` and `.` where people type a space.
+fn spaced(name: &str) -> String {
+    name.replace(['_', '-', '.'], " ")
+}
+
+/// Relevance of an exact match, or `None` if some of the (folded) terms is missing entirely.
 fn exact_score(row: &FileRow, terms: &[String]) -> Option<f64> {
-    let name = row.name.to_lowercase();
+    let name = fold(&row.name);
     let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
-    let dir = row.dir.to_lowercase();
-    let phrase = terms.join(" ");
+    let dir = fold(&row.dir);
 
     let mut score = 0.0;
     let mut all_in_name = true;
     for t in terms {
-        if let Some(pos) = name.find(t.as_str()) {
-            score += 8.0;
-            if pos == 0 || !name.as_bytes()[pos - 1].is_ascii_alphanumeric() {
-                score += 5.0; // starts a word: "inv" in "March Invoice"
-            }
+        if let Some((starts_word, _)) = fit(&name, t) {
+            score += if starts_word { 13.0 } else { 8.0 };
         } else if dir.contains(t.as_str()) {
             all_in_name = false;
             score += 3.0;
@@ -321,12 +355,20 @@ fn exact_score(row: &FileRow, terms: &[String]) -> Option<f64> {
             return None;
         }
     }
-    if stem == phrase {
+
+    let phrase = spaced(&terms.join(" "));
+    let spaced_name = spaced(&name);
+    if phrase == spaced(stem) || phrase == spaced_name {
         score += 100.0;
-    } else if stem.starts_with(&phrase) {
-        score += 60.0;
-    } else if name.contains(&phrase) {
-        score += 40.0;
+    } else if let Some((_, whole_word)) = fit(&spaced_name, &phrase) {
+        score += if spaced_name.starts_with(&phrase) {
+            60.0
+        } else {
+            40.0
+        };
+        if whole_word {
+            score += 25.0; // "tax": "Income Tax" before "Taxi receipt"
+        }
     } else if all_in_name {
         score += 25.0;
     }
@@ -382,17 +424,19 @@ fn allowed_typos(len: usize) -> usize {
     }
 }
 
-/// Every term must be within a small edit distance of some word in the name (or contained in
-/// it). Returns a score that shrinks with the number of typos.
-fn edit_match(terms: &[String], name: &str) -> Option<f64> {
-    let words: Vec<Vec<char>> = name
+/// Every term must be within a small edit distance of some word in the name, singular or plural,
+/// or contained in the name or folder. Returns a score that shrinks with the number of typos.
+fn edit_match(terms: &[String], name: &str, dir: &str) -> Option<f64> {
+    let mut words: Vec<&str> = name
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(|w| w.chars().collect())
         .collect();
+    let singular: Vec<&str> = words.iter().filter_map(|w| w.strip_suffix('s')).collect();
+    words.extend(singular);
+    let words: Vec<Vec<char>> = words.iter().map(|w| w.chars().collect()).collect();
     let mut typos = 0;
     for t in terms {
-        if name.contains(t.as_str()) {
+        if name.contains(t.as_str()) || dir.contains(t.as_str()) {
             continue;
         }
         let term: Vec<char> = t.chars().collect();
@@ -538,6 +582,107 @@ mod tests {
         let (_t, db) = sample();
         assert!(find(&db, "invocie").contains(&"invoice.pdf".to_string()));
         assert_eq!(find(&db, "resumee"), ["Resume.pdf"]);
+    }
+
+    #[test]
+    fn typos_in_plurals_and_next_to_a_folder_name() {
+        let (_t, db) = db_with(&[
+            (r"D:\Acme", "Invoices 2024.pdf"),
+            (r"D:\Bank", "Bank statements.pdf"),
+            (r"D:\Garden", "Planning.pdf"),
+        ]);
+        assert_eq!(find(&db, "invocie"), ["Invoices 2024.pdf"]);
+        assert_eq!(find(&db, "statment"), ["Bank statements.pdf"]);
+        assert_eq!(find(&db, "acme invocie"), ["Invoices 2024.pdf"]);
+        assert!(find(&db, "plant").is_empty());
+    }
+
+    #[test]
+    fn accents_do_not_matter() {
+        let (_t, db) = db_with(&[
+            (r"D:\Köln", "Résumé 2024.pdf"),
+            (r"D:\Work", "Re\u{301}sume\u{301} old.pdf"), // as macOS writes them
+            (r"D:\Work", "हिन्दी नोट्स.pdf"),
+            (r"D:\Work", "né.pdf"),
+        ]);
+        assert_eq!(find(&db, "resume").len(), 2);
+        assert_eq!(find(&db, "RÉSUMÉ").len(), 2);
+        assert_eq!(find(&db, "koln"), ["Résumé 2024.pdf"]);
+        assert_eq!(find(&db, "resmue 2024"), ["Résumé 2024.pdf"]);
+        assert_eq!(find(&db, "हिन्दी"), ["हिन्दी नोट्स.pdf"]);
+        assert_eq!(find(&db, "né"), ["né.pdf"]);
+        assert_eq!(find(&db, "ne"), ["né.pdf"]);
+        assert_ne!(fold("की"), fold("क")); // a vowel sign is not an accent
+    }
+
+    #[test]
+    fn whole_words_and_full_names_rank_first() {
+        let names = [
+            "Taxi receipt.pdf",
+            "Syntax guide.pdf",
+            "Income Tax 2024.pdf",
+            "CVS pharmacy bill.pdf",
+            "Harsh CV.pdf",
+            "invoice.pdf.docx",
+            "Old invoice.pdf",
+            "invoice.pdf",
+            "Draft of annual report comments.pdf",
+            "annual_report.pdf",
+            "Smart art.pdf",
+            "Smartphone.pdf",
+        ];
+        let (_t, db) = db_with(&names.map(|n| (r"D:\Docs", n)));
+        for (query, best) in [
+            ("tax", "Income Tax 2024.pdf"),
+            ("cv", "Harsh CV.pdf"),
+            ("invoice.pdf", "invoice.pdf"),
+            ("annual report", "annual_report.pdf"),
+            ("art", "Smart art.pdf"),
+        ] {
+            assert_eq!(find(&db, query)[0], best, "searching {query}");
+        }
+    }
+
+    #[test]
+    fn the_exact_name_survives_the_candidate_limit() {
+        let many: Vec<String> = (0..2_100).map(|i| format!("report hr {i}.pdf")).collect();
+        let mut names = vec![(
+            r"D:\A long folder name\with more inside\of it",
+            "Report.pdf",
+        )];
+        names.push((r"D:\Old", "HR.pdf"));
+        names.extend(many.iter().map(|n| (r"D:\Reports\hr", n.as_str())));
+        let (_t, db) = db_with(&names);
+        assert_eq!(find(&db, "report")[0], "Report.pdf");
+        assert_eq!(find(&db, "hr")[0], "HR.pdf");
+        let query = SearchQuery {
+            text: "report".into(),
+            ..Default::default()
+        };
+        assert!(search(&db.reader(), &query).unwrap().capped);
+    }
+
+    #[test]
+    fn short_words_and_symbols_do_not_stop_the_text_search() {
+        let (_t, db) = sample();
+        let id: i64 = db
+            .reader()
+            .query_row("SELECT id FROM files WHERE name = 'Resume.pdf'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let text = "Notes on type 2 diabetes, salt & pepper";
+        crate::db::text::set(&db.writer(), id, Some(text)).unwrap();
+        for query in [
+            "type 2 diabetes",
+            "salt & pepper",
+            "salt -- pepper",
+            "on diab",
+        ] {
+            assert_eq!(find(&db, query), ["Resume.pdf"], "searching {query}");
+        }
+        assert!(find(&db, "type 3 diabetes").is_empty());
+        assert_eq!(content_expr(&["&".into(), "b".into()]), None);
     }
 
     #[test]

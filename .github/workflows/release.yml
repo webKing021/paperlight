@@ -2,8 +2,9 @@ name: Release
 
 # Pushing a version tag (v1.1.0) builds the signed Windows installer and drafts a GitHub release
 # with it, its signature and latest.json, then adds the signed Linux packages (.deb, .rpm,
-# AppImage) to the same draft and to latest.json. Installed copies of Paperlight see the update only after the draft is
-# published.
+# AppImage) to the same draft and to latest.json, and at last checks that nothing is missing.
+# Installed copies of Paperlight see the update only after the draft is published. A published
+# release can't be changed any more, so publish it only when this whole workflow is green.
 on:
   push:
     tags: ["v*"]
@@ -23,6 +24,8 @@ jobs:
       notes: ${{ steps.notes.outputs.body }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -73,6 +76,12 @@ jobs:
           Add-Content $env:GITHUB_OUTPUT (($notes -join "`n").Trim())
           Add-Content $env:GITHUB_OUTPUT "PAPERLIGHT_NOTES"
 
+      - name: Tests
+        shell: bash
+        run: |
+          npm test
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Build, sign and draft the release
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
@@ -85,6 +94,8 @@ jobs:
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: true
           prerelease: false
+          # Off in tauri.conf.json, so that anyone can build without the key.
+          args: --config '{"bundle":{"createUpdaterArtifacts":true}}'
 
   # Linux packages, added to the draft the Windows job created. This job rewrites latest.json
   # with the Windows entries plus its own, so it needs the same release notes: they are the
@@ -95,6 +106,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build dependencies
         run: |
@@ -115,6 +128,12 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --ignore-scripts
 
+      - name: Tests
+        shell: bash
+        run: |
+          npm test
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Build the packages and add them to the draft
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
@@ -127,5 +146,28 @@ jobs:
           releaseBody: ${{ needs.release.outputs.notes }}
           releaseDraft: true
           prerelease: false
-          # tauri.linux.conf.json leaves signing off, so that anyone can build without the key.
+          # Off in tauri.conf.json, so that anyone can build without the key.
           args: --config '{"bundle":{"createUpdaterArtifacts":true}}'
+
+  check:
+    needs: linux
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Check the draft is complete
+        run: |
+          assets=$(gh api "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name==\"$TAG\" and .draft) | .assets[].name")
+          echo "$assets"
+          for pattern in 'latest\.json$' 'setup\.exe$' 'setup\.exe\.sig$' '\.deb$' '\.rpm$' '\.AppImage$'; do
+            echo "$assets" | grep -Eq "$pattern" || { echo "::error::The draft for $TAG has no file matching $pattern. Don't publish it."; exit 1; }
+          done
+          # Installed copies look themselves up in latest.json: without an entry for their kind of
+          # package the update would fail for them.
+          id=$(gh api "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name==\"$TAG\" and .draft) | .assets[] | select(.name==\"latest.json\") | .id")
+          gh api "repos/$GH_REPO/releases/assets/$id" -H "Accept: application/octet-stream" > latest.json
+          jq -e --arg version "${TAG#v}" '(.version | ltrimstr("v")) == $version and (.notes | length > 0) and ([.platforms[
+            "windows-x86_64", "linux-x86_64-appimage", "linux-x86_64-deb", "linux-x86_64-rpm"
+          ] | .url and .signature] | all)' latest.json || { echo "::error::latest.json for $TAG has the wrong version, no notes or a missing package. Don't publish it."; exit 1; }

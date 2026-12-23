@@ -10,9 +10,10 @@ pub mod text;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
+use crate::state::lock;
 
 pub struct Db {
     path: PathBuf,
@@ -37,6 +38,12 @@ impl Db {
         write.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         let read = Connection::open(path)?;
         configure(&read)?;
+        // Nothing works without these, so damage to them must show now (see open_or_replace).
+        for needed in ["settings", "roots", "exclusions"] {
+            let mut stmt = read.prepare(&format!("SELECT * FROM {needed}"))?;
+            let mut rows = stmt.query([])?;
+            while rows.next()?.is_some() {}
+        }
         Ok(Self {
             path: path.to_path_buf(),
             write: Mutex::new(write),
@@ -44,24 +51,53 @@ impl Db {
         })
     }
 
+    /// Opens the index. One that is damaged beyond reading is set aside under another name and a
+    /// new one started; the second value is where the damaged one went.
+    pub fn open_or_replace(path: &Path) -> AppResult<(Self, Option<PathBuf>)> {
+        match Self::open(path) {
+            Err(AppError::Db(e))
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+                ) =>
+            {
+                let aside = path.with_extension(format!("damaged-{}.db", now_ms()));
+                std::fs::rename(path, &aside)?;
+                for suffix in ["-wal", "-shm"] {
+                    let from = with_suffix(path, suffix);
+                    if from.exists() {
+                        std::fs::rename(from, with_suffix(&aside, suffix))?;
+                    }
+                }
+                Ok((Self::open(path)?, Some(aside)))
+            }
+            opened => Ok((opened?, None)),
+        }
+    }
+
     pub fn writer(&self) -> MutexGuard<'_, Connection> {
-        self.write.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.write)
     }
 
     /// Bytes the index takes on disk (database plus write-ahead log).
     pub fn size_on_disk(&self) -> u64 {
-        let mut total = 0;
-        for suffix in ["", "-wal", "-shm"] {
-            let mut p = self.path.clone().into_os_string();
-            p.push(suffix);
-            total += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        }
-        total
+        ["", "-wal", "-shm"]
+            .iter()
+            .filter_map(|suffix| std::fs::metadata(with_suffix(&self.path, suffix)).ok())
+            .map(|m| m.len())
+            .sum()
     }
 
     pub fn reader(&self) -> MutexGuard<'_, Connection> {
-        self.read.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.read)
     }
+}
+
+/// SQLite keeps its working files next to the database, named after it.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
 }
 
 fn configure(conn: &Connection) -> AppResult<()> {
@@ -101,6 +137,21 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn a_damaged_index_is_set_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("paperlight.db");
+        std::fs::write(&path, "not a database at all ".repeat(100)).unwrap();
+        let (db, aside) = Db::open_or_replace(&path).unwrap();
+        assert!(std::fs::read(aside.unwrap()).unwrap().starts_with(b"not a"));
+        roots::set_setting(&db.writer(), "x", "1").unwrap();
+        drop(db);
+        // A healthy one is opened as it is.
+        let (db, aside) = Db::open_or_replace(&path).unwrap();
+        assert_eq!(aside, None);
+        assert!(roots::get_setting(&db.reader(), "x").unwrap().is_some());
+    }
 
     #[test]
     fn freed_pages_are_given_back() {
