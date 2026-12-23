@@ -445,9 +445,11 @@ fn is_relevant(ev: &Event, scope: &Scope) -> bool {
         if scope.excluded(p) {
             return false;
         }
-        // Folders can have such names too ("site.old"). Windows doesn't say what was created.
+        // Folders can have such names too ("site.old"). Windows doesn't say what was created or
+        // removed, and what was removed can't be looked at any more.
         let folder = match ev.kind {
-            EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => true,
+            EventKind::Create(CreateKind::Folder)
+            | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any) => true,
             EventKind::Create(CreateKind::Any) => p.is_dir(),
             _ => false,
         };
@@ -1240,6 +1242,7 @@ mod tests {
         let dotted = f.root.join("site.old");
         fs::create_dir(&dotted).unwrap();
         assert!(is_relevant(&created(&dotted), &f.scope));
+        assert!(is_relevant(&removed(&dotted), &f.scope));
         // "Events were lost" names no path and must still get through.
         let lost = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
         assert!(is_relevant(&lost, &f.scope));

@@ -3,7 +3,7 @@
 All notable changes to Paperlight are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.2.5] - 2026-12-23
 
 ### Added
 - **Linux updates itself.** When a new version is out, **Update now** downloads and installs it
@@ -23,6 +23,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Favourites, tags and history are safer.** They could be lost when a folder could not be read
   during a scan, a drive was not mounted, a folder above a location was added while scanning, or
   a folder was renamed or moved at the wrong moment. All of these now keep them.
+- Documents renamed or moved while Paperlight was closed keep their favourite, tags and history.
+- A damaged index no longer keeps Paperlight from starting: it is set aside, a new one is started,
+  and a message says so. Other problems at the start are shown too instead of nothing at all.
+- An .xlsx or .xlsb file with a stray cell far away from the others no longer takes a lot of memory.
+- Windows: documents in a deleted folder with a name like `site.old` leave the list at once.
 - A folder you chose yourself is indexed whatever its name (`.notes`, for example).
 - A document that was locked or on an unplugged drive is read again later. Before, the words
   inside it stayed unsearchable.
@@ -48,6 +53,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   before "Taxi receipt"), `_` and `-` count as spaces, an exact name is always found, and typos
   are also forgiven in plurals. Short words and symbols ("type 2 diabetes", "salt & pepper") no
   longer switch off the search inside documents.
+- **Accents don't matter in names any more:** "resume" finds "Résumé.pdf", and the other way round.
+- The text of large PowerPoint, Word and text files is read too. Only PDFs and spreadsheets over
+  40 MB are still found by name alone.
 - Faster with large collections: searches that mix long and short words, reading text for the
   first time, and refreshing the list. A slow drive no longer freezes the window.
 

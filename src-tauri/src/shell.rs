@@ -47,6 +47,41 @@ pub const AUTOSTART_NAME: &str = if cfg!(debug_assertions) {
     "Paperlight"
 };
 
+/// Shows a plain system message and waits until it is closed: for what must be said while there
+/// is no window to say it in.
+pub fn message(text: &str) {
+    eprintln!("paperlight: {text}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+        let (text, title) = (wide(text), wide("Paperlight"));
+        // SAFETY: both strings end in a zero and live until the call returns.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::*;
+        let dialog = gtk::MessageDialog::new(
+            None::<&gtk::Window>,
+            gtk::DialogFlags::empty(),
+            gtk::MessageType::Warning,
+            gtk::ButtonsType::Ok,
+            text,
+        );
+        dialog.set_title("Paperlight");
+        dialog.run();
+        dialog.close();
+    }
+}
+
 /// The tray's autostart item.
 const STARTUP_LABEL: &str = if cfg!(windows) {
     "Start with Windows"

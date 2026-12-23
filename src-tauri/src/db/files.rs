@@ -1,6 +1,7 @@
 //! The `files` table: change-only writes from scans, stats and paged listing.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use rusqlite::{
     params, params_from_iter, types::Value, Connection, OptionalExtension, Row, Transaction,
@@ -199,6 +200,76 @@ pub fn delete_ids(conn: &Connection, ids: &[i64]) -> AppResult<usize> {
 pub fn is_still_there(conn: &Connection, known: &Known) -> AppResult<bool> {
     let mut stmt = conn.prepare_cached("SELECT 1 FROM files WHERE id = ?1 AND path = ?2")?;
     Ok(stmt.exists(params![known.id, known.path])?)
+}
+
+/// A document the user did something with: what must not be lost.
+const HAS_HISTORY: &str = "(is_favourite = 1 OR last_opened_at IS NOT NULL
+     OR EXISTS (SELECT 1 FROM file_tags WHERE file_id = files.id))";
+
+pub fn has_history(conn: &Connection, id: i64) -> AppResult<bool> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT 1 FROM files WHERE id = ?1 AND {HAS_HISTORY}"
+    ))?;
+    Ok(stmt.exists([id])?)
+}
+
+/// What a document that is gone must have in common with one that was found, besides size, date
+/// and format, to be taken for the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alike {
+    /// Name and the name of the folder: a folder above was renamed or moved.
+    NameAndFolder,
+    /// Name: it was moved.
+    Name,
+    /// Nothing else: it was renamed.
+    Date,
+}
+
+/// Looks for a document that is gone from its place among those found since `since`: same size,
+/// date and format, which a rename or a move leaves as they are. If exactly one fits, the old
+/// row (with its favourite, tags and history) takes the new one's place.
+pub fn follow_move(tx: &Transaction, gone: &Known, alike: Alike, since: i64) -> AppResult<bool> {
+    let folder = |path: &str| {
+        let folder = Path::new(path).parent().and_then(Path::file_name);
+        folder.map(|f| f.to_string_lossy().to_lowercase())
+    };
+    let fits: Vec<i64> = {
+        let mut stmt = tx.prepare_cached(&format!(
+            "SELECT id, name, path FROM files
+             WHERE size = ?1 AND modified_at = ?2 AND first_seen_at >= ?3 AND id <> ?4
+               AND ext = (SELECT ext FROM files WHERE id = ?4) AND NOT {HAS_HISTORY}"
+        ))?;
+        let rows = stmt.query_map(params![gone.size, gone.modified_at, since, gone.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        let found: Vec<(i64, String, String)> = rows.collect::<Result<_, _>>()?;
+        let same_name = |name: &str| name.to_lowercase() == gone.name.to_lowercase();
+        found
+            .into_iter()
+            .filter(|(_, name, path)| match alike {
+                Alike::NameAndFolder => same_name(name) && folder(path) == folder(&gone.path),
+                Alike::Name => same_name(name),
+                Alike::Date => true,
+            })
+            .map(|(id, ..)| id)
+            .collect()
+    };
+    let [found] = fits[..] else {
+        return Ok(false);
+    };
+    let (path, name, dir, root_id, created_at): (String, String, String, i64, Option<i64>) = tx
+        .query_row(
+            "SELECT path, name, dir, root_id, created_at FROM files WHERE id = ?1",
+            [found],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+    delete_ids(tx, &[found])?; // first, because no two rows can have the same path
+    tx.execute(
+        "UPDATE files SET path = ?2, name = ?3, dir = ?4, root_id = ?5, created_at = ?6
+         WHERE id = ?1",
+        params![gone.id, path, name, dir, root_id, created_at],
+    )?;
+    Ok(true)
 }
 
 /// Drops rows that belong to no root (left by versions before 1.2.5 when a location was

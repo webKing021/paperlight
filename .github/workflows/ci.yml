@@ -48,6 +48,9 @@ jobs:
       - name: Type-check & build frontend
         run: npm run build
 
+      - name: Interface tests
+        run: npm test
+
       - name: Rust format
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 

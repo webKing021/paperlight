@@ -115,6 +115,11 @@ pub fn get_setting(conn: &Connection, key: &str) -> AppResult<Option<String>> {
         .optional()?)
 }
 
+pub fn remove_setting(conn: &Connection, key: &str) -> AppResult<()> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    Ok(())
+}
+
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> AppResult<()> {
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)

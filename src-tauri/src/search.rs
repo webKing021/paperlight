@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use crate::db::files::{attach_tags, FileRow, Page, ViewFilter, FILE_COLUMNS};
 use crate::db::now_ms;
+use crate::db::text::fold;
 use crate::error::AppResult;
 
 const MAX_CANDIDATES: i64 = 2_000;
@@ -65,6 +66,8 @@ pub fn search(conn: &Connection, q: &SearchQuery) -> AppResult<Page> {
         });
     }
 
+    let folded: Vec<String> = terms.iter().map(|t| fold(t)).collect();
+
     let (filter_sql, filter_args) = q.filter.to_sql();
     let now = now_ms();
     let mut results: HashMap<i64, Scored> = HashMap::new();
@@ -72,7 +75,7 @@ pub fn search(conn: &Connection, q: &SearchQuery) -> AppResult<Page> {
     let candidates = exact_candidates(conn, &terms, &filter_sql, &filter_args)?;
     let mut capped = candidates.len() as i64 == MAX_CANDIDATES;
     for row in candidates {
-        if let Some(score) = exact_score(&row, &terms) {
+        if let Some(score) = exact_score(&row, &folded) {
             let score = EXACT_BASE + score + boost(&row, now);
             results.insert(
                 row.id,
@@ -112,15 +115,15 @@ pub fn search(conn: &Connection, q: &SearchQuery) -> AppResult<Page> {
         }
     }
 
-    let joined: String = terms.join(" ");
+    let joined: String = folded.join(" ");
     if results.len() < FUZZY_WHEN_FEWER_THAN && joined.chars().count() >= 4 {
         let query_grams = trigrams(&joined.replace(' ', ""));
         for row in fuzzy_candidates(conn, &query_grams, &filter_sql, &filter_args)? {
             if results.contains_key(&row.id) {
                 continue;
             }
-            let name = row.name.to_lowercase();
-            let fuzzy = match edit_match(&terms, &name, &row.dir.to_lowercase()) {
+            let name = fold(&row.name);
+            let fuzzy = match edit_match(&folded, &name, &fold(&row.dir)) {
                 Some(score) => score,
                 None => {
                     let sim = similarity(&query_grams, &name);
@@ -191,7 +194,7 @@ fn exact_candidates(
     filter_args: &[Value],
 ) -> AppResult<Vec<FileRow>> {
     let (long, short): (Vec<&String>, Vec<&String>) =
-        terms.iter().partition(|t| t.chars().count() >= 3);
+        terms.iter().partition(|t| fold(t).chars().count() >= 3);
     let mut args: Vec<Value> = Vec::new();
     let mut conds = Vec::new();
     let (from, best_first) = if long.is_empty() {
@@ -206,8 +209,8 @@ fn exact_candidates(
         )
     };
     for t in short {
-        conds.push("(f.name LIKE ? ESCAPE '\\' OR f.dir LIKE ? ESCAPE '\\')");
-        let pattern = Value::Text(format!("%{}%", like_escape(t)));
+        conds.push("(pl_fold(f.name) LIKE ? ESCAPE '\\' OR pl_fold(f.dir) LIKE ? ESCAPE '\\')");
+        let pattern = Value::Text(format!("%{}%", like_escape(&fold(t))));
         args.extend([pattern.clone(), pattern]);
     }
     args.extend_from_slice(filter_args);
@@ -334,11 +337,11 @@ fn spaced(name: &str) -> String {
     name.replace(['_', '-', '.'], " ")
 }
 
-/// Relevance of an exact match, or `None` if some term is missing entirely.
+/// Relevance of an exact match, or `None` if some of the (folded) terms is missing entirely.
 fn exact_score(row: &FileRow, terms: &[String]) -> Option<f64> {
-    let name = row.name.to_lowercase();
+    let name = fold(&row.name);
     let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
-    let dir = row.dir.to_lowercase();
+    let dir = fold(&row.dir);
 
     let mut score = 0.0;
     let mut all_in_name = true;
@@ -592,6 +595,24 @@ mod tests {
         assert_eq!(find(&db, "statment"), ["Bank statements.pdf"]);
         assert_eq!(find(&db, "acme invocie"), ["Invoices 2024.pdf"]);
         assert!(find(&db, "plant").is_empty());
+    }
+
+    #[test]
+    fn accents_do_not_matter() {
+        let (_t, db) = db_with(&[
+            (r"D:\Köln", "Résumé 2024.pdf"),
+            (r"D:\Work", "Re\u{301}sume\u{301} old.pdf"), // as macOS writes them
+            (r"D:\Work", "हिन्दी नोट्स.pdf"),
+            (r"D:\Work", "né.pdf"),
+        ]);
+        assert_eq!(find(&db, "resume").len(), 2);
+        assert_eq!(find(&db, "RÉSUMÉ").len(), 2);
+        assert_eq!(find(&db, "koln"), ["Résumé 2024.pdf"]);
+        assert_eq!(find(&db, "resmue 2024"), ["Résumé 2024.pdf"]);
+        assert_eq!(find(&db, "हिन्दी"), ["हिन्दी नोट्स.pdf"]);
+        assert_eq!(find(&db, "né"), ["né.pdf"]);
+        assert_eq!(find(&db, "ne"), ["né.pdf"]);
+        assert_ne!(fold("की"), fold("क")); // a vowel sign is not an accent
     }
 
     #[test]

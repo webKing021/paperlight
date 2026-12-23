@@ -1,6 +1,6 @@
 [package]
 name = "paperlight"
-version = "1.2.4"
+version = "1.2.5"
 description = "A spotlight for every document on your PC"
 authors = ["webKing021"]
 edition = "2021"
@@ -36,6 +36,7 @@ tauri-plugin-global-shortcut = "2.3.2"
 tauri-plugin-autostart = "2.5.1"
 blake3 = "1.8.7"
 flate2 = "1"
+unicode-normalization = "0.1"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 drag = "2.1.1"
@@ -49,7 +50,7 @@ opt-level = 3
 strip = true
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
 
 # The same GTK the window already uses; only for putting a file on the clipboard.
 [target.'cfg(target_os = "linux")'.dependencies]

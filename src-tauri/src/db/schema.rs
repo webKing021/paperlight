@@ -150,6 +150,19 @@ const MIGRATIONS: &[&str] = &[
 
     -- Read again: other encodings than UTF-8 came out garbled before.
     UPDATE files SET content_status = 0 WHERE ext IN ('csv', 'txt', 'md', 'rtf');
+    -- Read at last: only PDFs and spreadsheets have a size limit now.
+    UPDATE files SET content_status = 0
+     WHERE content_status = 2 AND size > 41943040
+       AND ext IN ('docx', 'docm', 'dotx', 'pptx', 'pptm', 'ppsx', 'odt', 'odp');
+
+    -- Names and folders match with and without accents, like the text inside always did.
+    DROP TABLE files_fts;
+    CREATE VIRTUAL TABLE files_fts USING fts5(
+        name, dir,
+        content = 'files', content_rowid = 'id',
+        tokenize = 'trigram remove_diacritics 1'
+    );
+    INSERT INTO files_fts (files_fts) VALUES ('rebuild');
     "#,
 ];
 
