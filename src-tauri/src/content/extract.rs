@@ -20,7 +20,7 @@ pub enum Extracted {
     Text(String),
     /// Format we don't read (e.g. legacy binary .doc) or file too large.
     Unsupported,
-    /// The file can't be opened right now, or reading it would download it from the cloud.
+    /// The file can't be read right now, or reading it would download it from the cloud.
     Unreachable,
 }
 

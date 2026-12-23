@@ -85,8 +85,8 @@ fn copy_table(old: &Connection, new: &Connection, table: &str) -> rusqlite::Resu
 
     // A damaged page ends the reading. What lies behind it is reached from the other end.
     let mut complete = true;
-    for order in ["ASC", "DESC"] {
-        let mut read = old.prepare(&format!("SELECT {list} FROM {table} ORDER BY 1 {order}"))?;
+    for order in ["NOT INDEXED", "ORDER BY 1 DESC"] {
+        let mut read = old.prepare(&format!("SELECT {list} FROM {table} {order}"))?;
         let mut rows = read.query([])?;
         let reached_end = loop {
             match rows.next() {
@@ -271,6 +271,20 @@ mod tests {
         let kept = count(&db, "SELECT COUNT(*) FROM files");
         assert!((400..500).contains(&kept), "{kept}");
         assert_eq!(count(&db, "SELECT MAX(id) FROM files"), 500);
+    }
+
+    #[test]
+    fn a_damaged_lookup_costs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("paperlight.db");
+        old_index(&path);
+        drop(Db::open(&path).unwrap()); // up to date already, so nothing else would notice
+        damage(&path, "sqlite_autoindex_settings_1");
+        let (db, damaged) = Db::open_or_replace(&path).unwrap();
+        assert!(damaged.unwrap().all_rescued);
+        let scanned = roots::get_setting(&db.reader(), "last_scan_at").unwrap();
+        assert!(scanned.is_some());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM file_tags"), 50);
     }
 
     #[test]

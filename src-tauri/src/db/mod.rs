@@ -41,9 +41,20 @@ impl Db {
         configure(&read)?;
         // Nothing works without these, so damage to them must show now (see open_or_replace).
         for needed in ["settings", "roots", "exclusions"] {
-            let mut stmt = read.prepare(&format!("SELECT * FROM {needed}"))?;
-            let mut rows = stmt.query([])?;
-            while rows.next()?.is_some() {}
+            // The table itself, and the index that finds a row in it by its name.
+            for via in [
+                "NOT INDEXED".to_string(),
+                format!("INDEXED BY sqlite_autoindex_{needed}_1 ORDER BY 1"),
+            ] {
+                let columns = match needed {
+                    "settings" => "key, value",
+                    "roots" => "path, enabled",
+                    _ => "pattern",
+                };
+                let mut stmt = read.prepare(&format!("SELECT {columns} FROM {needed} {via}"))?;
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
+            }
         }
         Ok(Self {
             path: path.to_path_buf(),
@@ -61,12 +72,7 @@ impl Db {
             std::fs::rename(&fresh, path)?; // interrupted between the two renames below
         }
         match Self::open(path) {
-            Err(AppError::Db(e))
-                if matches!(
-                    e.sqlite_error_code(),
-                    Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
-                ) =>
-            {
+            Err(AppError::Db(e)) if is_damage(&e) => {
                 for suffix in ["", "-wal", "-shm"] {
                     let leftover = with_suffix(&fresh, suffix);
                     if leftover.exists() {
@@ -113,6 +119,17 @@ impl Db {
     pub fn reader(&self) -> MutexGuard<'_, Connection> {
         lock(&self.read)
     }
+}
+
+/// True if the file itself is the problem, not something that may pass, like a full disk.
+fn is_damage(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    ) || e
+        .sqlite_error()
+        // Windows: a bad sector. Other systems call that a damaged database too.
+        .is_some_and(|e| e.extended_code == rusqlite::ffi::SQLITE_IOERR_READ)
 }
 
 /// What became of a damaged index.
