@@ -173,11 +173,23 @@ pub const DEFAULT_EXCLUSIONS: &[&str] = &[
     "/var",
     "/boot",
     "/lost+found",
+    "/etc",
+    "/opt",
+    "/root",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/nix",
     "snap",
     "node_modules",
     "__pycache__",
     "site-packages",
     "venv",
+    "anaconda3",
+    "miniconda3",
+    "miniforge3",
 ];
 
 /// Compiled exclusion rules. Folders starting with `$` (`$Recycle.Bin`, `$WinREAgent`…) and

@@ -34,6 +34,13 @@ pub fn normalize_root(path: &str) -> String {
     }
 }
 
+/// True for a location whose files can be judged by what is on disk right now: it can be read
+/// and holds something. An unplugged drive leaves no folder behind on Windows, but often an
+/// empty one on Linux, where its documents only look deleted.
+pub fn is_online(location: &str) -> bool {
+    std::fs::read_dir(location).is_ok_and(|mut entries| entries.next().is_some())
+}
+
 /// True when `child` is `parent` itself or lies somewhere below it (case-insensitive).
 pub fn is_within(child: &str, parent: &str) -> bool {
     let c = child.to_lowercase();

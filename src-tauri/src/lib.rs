@@ -11,7 +11,6 @@ mod shell;
 mod state;
 
 use tauri::{Manager, RunEvent};
-use tauri_plugin_autostart::MacosLauncher;
 
 use crate::db::Db;
 use crate::state::AppState;
@@ -28,10 +27,12 @@ pub fn run() {
         // In-app updates: checks the signed latest.json on GitHub Releases (see tauri.conf.json).
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
-            Some(vec!["--hidden"]),
-        ))
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name(shell::AUTOSTART_NAME)
+                .arg("--hidden")
+                .build(),
+        )
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| shell::on_hotkey(app, event.state()))
@@ -48,10 +49,7 @@ pub fn run() {
             indexer::seed_defaults(&db)?;
             app.manage(AppState::new(db));
             let reader = content::start(app.handle())?;
-            *app.state::<AppState>()
-                .content_wake
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(reader);
+            *state::lock(&app.state::<AppState>().content_wake) = Some(reader);
             indexer::sync_on_launch_if_stale(app.handle())?;
             let indexed =
                 db::roots::get_setting(&app.state::<AppState>().db.reader(), "last_scan_at")?
@@ -75,7 +73,6 @@ pub fn run() {
             commands::add_root,
             commands::remove_root,
             commands::set_root_enabled,
-            commands::list_exclusions,
             commands::add_exclusion,
             commands::remove_exclusion,
             commands::start_scan,

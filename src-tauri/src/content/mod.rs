@@ -19,18 +19,24 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::db::{roots, Db};
 use crate::error::AppResult;
 use crate::indexer::priority;
-use crate::state::AppState;
+use crate::state::{lock, AppState};
 use extract::Extracted;
 
-// content_status: 0 = waiting, 1 = read, 2 = skipped, 3 = failed
+// content_status: 0 = waiting, 1 = read, 2 = skipped, 3 = failed, 4 = could not be opened
 const DONE: i64 = 1;
 const SKIPPED: i64 = 2;
 const FAILED: i64 = 3;
+/// Nothing wrong with the document itself: its drive is unplugged, another program has it
+/// locked, or it is only in the cloud. Tried again after the next scan that finds it.
+const UNREACHABLE: i64 = 4;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// A short breather between files keeps disk usage gentle during large backlogs.
 const PAUSE: Duration = Duration::from_millis(15);
 const BATCH: i64 = 8;
+/// How long to wait when the index can't be written (a full disk), instead of reading the same
+/// documents over and over.
+const STORE_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,7 +66,7 @@ pub fn start(app: &AppHandle) -> std::io::Result<Sender<()>> {
 /// Tells the reader there may be new or changed documents.
 pub fn wake(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let guard = state.content_wake.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = lock(&state.content_wake);
     if let Some(tx) = guard.as_ref() {
         let _ = tx.send(());
     }
@@ -144,6 +150,8 @@ fn run(app: AppHandle, rx: Receiver<()>) {
             let (status, text) = read_with_timeout(&job);
             if let Err(e) = store(&state.db, &job, status, text.as_deref()) {
                 eprintln!("paperlight: could not store text of {}: {e}", job.path);
+                std::thread::sleep(STORE_RETRY);
+                break;
             }
             if last_emit.elapsed() > Duration::from_millis(700) {
                 last_emit = Instant::now();
@@ -173,6 +181,15 @@ fn next_jobs(db: &Db) -> AppResult<Vec<Job>> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Queues documents of a location that could not be opened before (call after scanning it).
+pub fn retry_unreachable(conn: &Connection, root_id: i64) -> AppResult<()> {
+    conn.execute(
+        "UPDATE files SET content_status = 0 WHERE root_id = ?1 AND content_status = ?2",
+        [root_id, UNREACHABLE],
+    )?;
+    Ok(())
+}
+
 pub fn pending_count(conn: &Connection) -> AppResult<i64> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM files WHERE content_status = 0",
@@ -199,6 +216,7 @@ fn read_with_timeout(job: &Job) -> (i64, Option<String>) {
     match rx.recv_timeout(TIMEOUT) {
         Ok(Ok(Ok(Extracted::Text(text)))) => (DONE, Some(text)),
         Ok(Ok(Ok(Extracted::Unsupported))) => (SKIPPED, None),
+        Ok(Ok(Ok(Extracted::Unreachable))) => (UNREACHABLE, None),
         // An error, a panic inside a parser, or a timeout (the helper thread is abandoned).
         _ => (FAILED, None),
     }
@@ -207,13 +225,16 @@ fn read_with_timeout(job: &Job) -> (i64, Option<String>) {
 fn store(db: &Db, job: &Job, status: i64, text: Option<&str>) -> AppResult<()> {
     let mut conn = db.writer();
     let tx = conn.transaction()?;
-    crate::db::text::set(&tx, job.id, text)?;
-    // Only mark it read if the file didn't change while we were reading it.
-    tx.execute(
+    // Only if the document is still in the index and didn't change while it was being read.
+    let current = tx.execute(
         "UPDATE files SET content_status = ?2
          WHERE id = ?1 AND size = ?3 AND modified_at IS ?4",
         params![job.id, status, job.size, job.modified_at],
     )?;
+    // Text read earlier stays searchable while the document can't be opened.
+    if current > 0 && status != UNREACHABLE {
+        crate::db::text::set(&tx, job.id, text)?;
+    }
     // The read finished (well or badly), so it is no longer "the one being read".
     clear_reading_note(&tx)?;
     tx.commit()?;
@@ -277,6 +298,45 @@ mod tests {
         assert_eq!(status(&db, job.id), FAILED);
         assert!(next_jobs(&db).unwrap().is_empty());
         assert_eq!(reading_note(&db.reader()).unwrap(), None);
+    }
+
+    #[test]
+    fn text_of_a_document_that_left_the_index_is_not_kept() {
+        let (_tmp, db, job) = db_with_file();
+        crate::db::files::delete_ids(&db.writer(), &[job.id]).unwrap();
+        store(&db, &job, DONE, Some("private words")).unwrap();
+        let kept: i64 = db
+            .reader()
+            .query_row("SELECT COUNT(*) FROM doc_text", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 0);
+    }
+
+    #[test]
+    fn a_document_that_could_not_be_opened_is_tried_again() {
+        let (_tmp, db, job) = db_with_file();
+        store(&db, &job, DONE, Some("some text")).unwrap();
+        let (status_read, text) = read_with_timeout(&Job {
+            path: "no such file.pdf".into(),
+            ext: "pdf".into(),
+            ..job
+        });
+        assert_eq!((status_read, text.as_deref()), (UNREACHABLE, None));
+        let job = Job {
+            path: String::new(),
+            ext: String::new(),
+            ..job
+        };
+        store(&db, &job, status_read, None).unwrap();
+        let kept: i64 = db
+            .reader()
+            .query_row("SELECT COUNT(*) FROM doc_text", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((status(&db, job.id), kept), (UNREACHABLE, 1));
+
+        let root = roots::list_roots(&db.reader()).unwrap().remove(0);
+        retry_unreachable(&db.writer(), root.id).unwrap();
+        assert_eq!(status(&db, job.id), 0);
     }
 
     #[test]

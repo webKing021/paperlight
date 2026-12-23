@@ -61,6 +61,7 @@ export function SearchBar({ detailsToggle }: { detailsToggle: boolean }) {
         <input
           ref={inputRef}
           autoFocus
+          data-moves-list
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => e.key === "Escape" && setQuery("")}

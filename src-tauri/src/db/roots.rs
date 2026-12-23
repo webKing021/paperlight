@@ -26,7 +26,7 @@ pub fn list_roots(conn: &Connection) -> AppResult<Vec<Root>> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-pub use crate::paths::{is_within, normalize_root};
+pub use crate::paths::{is_online, is_within, normalize_root};
 
 /// Adds a root. Nested roots are avoided: adding a folder already covered by a root is an
 /// error, and adding a parent of existing roots replaces them.
@@ -43,25 +43,32 @@ pub fn add_root(conn: &mut Connection, path: &str) -> AppResult<Root> {
         )));
     }
     let tx = conn.transaction()?;
-    for child in existing.iter().filter(|r| is_within(&r.path, &path)) {
-        // Files keep their rows; they are re-attached to the new root on the next scan.
-        tx.execute(
-            "UPDATE files SET root_id = NULL WHERE root_id = ?1",
-            [child.id],
-        )?;
-        tx.execute("DELETE FROM roots WHERE id = ?1", [child.id])?;
-    }
     tx.execute(
         "INSERT INTO roots (path, enabled, added_at) VALUES (?1, 1, ?2)",
         params![path, now_ms()],
     )?;
     let id = tx.last_insert_rowid();
+    for child in existing.iter().filter(|r| is_within(&r.path, &path)) {
+        // Its files move over with everything attached to them, never without a root in
+        // between: a scan that is running right now would delete them.
+        tx.execute(
+            "UPDATE files SET root_id = ?2 WHERE root_id = ?1",
+            [child.id, id],
+        )?;
+        tx.execute("DELETE FROM roots WHERE id = ?1", [child.id])?;
+    }
     tx.commit()?;
     Ok(Root {
         id,
         path,
         enabled: true,
     })
+}
+
+/// False once a location was removed, for example while it is being scanned.
+pub fn exists(conn: &Connection, id: i64) -> AppResult<bool> {
+    let mut stmt = conn.prepare_cached("SELECT 1 FROM roots WHERE id = ?1")?;
+    Ok(stmt.exists([id])?)
 }
 
 pub fn remove_root(conn: &Connection, id: i64) -> AppResult<()> {

@@ -1,5 +1,6 @@
 import { api, type FileRow } from "./api";
 import { useIndex } from "../stores";
+import { plural } from "./format";
 import { useUi } from "../stores/ui";
 
 const toast = (text: string, tone?: "info" | "error") => useUi.getState().toast(text, tone);
@@ -78,8 +79,7 @@ export async function toggleTag(row: FileRow, tagId: number) {
 export async function excludeFolder(path: string) {
   try {
     const removed = await api.addExclusion(path);
-    const docs = removed === 1 ? "1 document" : `${removed.toLocaleString()} documents`;
-    toast(`Excluded ${path}: ${docs} removed from Paperlight. Undo in Settings.`);
+    toast(`Excluded ${path}: ${plural(removed, "document")} removed from Paperlight. Undo in Settings.`);
     touched();
   } catch (e) {
     toast(String(e), "error");

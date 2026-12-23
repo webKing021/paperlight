@@ -5,13 +5,11 @@ export function Switch({
   checked,
   onChange,
   label,
-  disabled,
 }: {
   checked: boolean;
   onChange: (on: boolean) => void;
   /** Accessible name when there is no visible label next to it. */
   label: string;
-  disabled?: boolean;
 }) {
   return (
     <button
@@ -19,10 +17,9 @@ export function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
-      disabled={disabled}
       onClick={() => onChange(!checked)}
       className={clsx(
-        "relative h-5 w-9 shrink-0 rounded-full border transition-colors duration-150 disabled:opacity-40",
+        "relative h-5 w-9 shrink-0 rounded-full border transition-colors duration-150",
         checked ? "border-ink bg-ink" : "border-line-strong bg-paper-2 hover:border-pencil",
       )}
     >

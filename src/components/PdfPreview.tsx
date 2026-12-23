@@ -21,6 +21,7 @@ function loadPdfJs(): Promise<PdfJs> {
 export function PdfPreview({ id, width }: { id: number; width: number }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [error, setError] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -48,8 +49,11 @@ export function PdfPreview({ id, width }: { id: number; width: number }) {
           // Only the bitmap is kept; the parsed document is released right away.
           task.destroy();
         }
-      } catch {
-        if (!cancelled) setState("error");
+      } catch (e) {
+        if (cancelled) return;
+        // Messages from Paperlight are plain text; pdf.js reports what is wrong inside the file.
+        setError(typeof e === "string" ? e : "This PDF can't be previewed.");
+        setState("error");
       }
     })();
     return () => {
@@ -57,7 +61,7 @@ export function PdfPreview({ id, width }: { id: number; width: number }) {
     };
   }, [id, width]);
 
-  if (state === "error") return null;
+  if (state === "error") return <p className="text-[12px] text-pencil">{error}</p>;
   const page =
     "rounded-[3px] bg-white shadow-[0_0_0_1px_rgb(0_0_0/0.05),0_2px_4px_rgb(0_0_0/0.04),0_12px_28px_-12px_rgb(0_0_0/0.28)]";
   return (

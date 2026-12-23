@@ -1,7 +1,7 @@
 import { RotateCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { api, events, type DupGroup, type DupProgress } from "../lib/api";
-import { formatSize } from "../lib/format";
+import { formatSize, plural } from "../lib/format";
 import { SEP } from "../lib/platform";
 import { useIndex } from "../stores";
 import { DocRow, PageHeader, SectionLabel } from "./DocRow";
@@ -10,11 +10,9 @@ import { EmptyState } from "./FileList";
 /** Rendering thousands of groups helps nobody; the biggest ones matter most. */
 const MAX_GROUPS = 300;
 
-/** Last result, so coming back to the view shows it at once while it is re-checked. */
-let cached: DupGroup[] | null = null;
-
 export default function DuplicatesView() {
-  const [groups, setGroups] = useState<DupGroup[] | null>(cached);
+  // Kept in the store, so coming back to the view shows the last result while it is re-checked.
+  const groups = useIndex((s) => s.duplicates);
   const [progress, setProgress] = useState<DupProgress | null>(null);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -23,10 +21,7 @@ export default function DuplicatesView() {
     setRunning(true);
     setError(null);
     try {
-      const found = await api.findDuplicates();
-      cached = found;
-      setGroups(found);
-      useIndex.setState({ duplicateSets: found.length }); // shown in the sidebar
+      useIndex.setState({ duplicates: await api.findDuplicates() });
     } catch (e) {
       setError(String(e));
     } finally {
@@ -52,7 +47,7 @@ export default function DuplicatesView() {
         title="Duplicates"
         summary={
           groups && sets > 0
-            ? `${sets === 1 ? "1 set" : `${sets.toLocaleString()} sets`} of identical documents · ${formatSize(extra)} in extra copies`
+            ? `${plural(sets, "set")} of identical documents · ${formatSize(extra)} in extra copies`
             : "Documents with exactly the same contents, wherever they are."
         }
         action={

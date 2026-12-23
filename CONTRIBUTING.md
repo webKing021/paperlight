@@ -27,7 +27,8 @@ npm run tauri dev
 ```
 
 Tip: `PAPERLIGHT_DATA_DIR=<some folder>` keeps a separate index, so you can experiment
-without touching your real one.
+without touching your real one. Quit an installed Paperlight from its tray icon first: only one
+can run at a time, and a second one just brings the first forward.
 
 ## Project layout
 
@@ -43,7 +44,7 @@ src-tauri/src/
   shell.rs          tray, hotkey, quick-search window
 ```
 
-`PLAN.md` explains the design; `CHANGELOG.md` lists what changed.
+`PLAN.md` is the original plan and explains the design; `CHANGELOG.md` lists what changed.
 
 ## Making a change
 
@@ -70,13 +71,14 @@ Commit messages follow [Conventional Commits](https://www.conventionalcommits.or
 Installed copies update themselves from GitHub Releases, so a release is just a tag:
 
 1. Bump the version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`,
-   and move the *Unreleased* notes in `CHANGELOG.md` under `## [x.y.z] - date`.
+   run `npm install` and `cargo check` so that both lock files follow, and move the *Unreleased* notes in `CHANGELOG.md` under `## [x.y.z] - date`.
 2. Merge into `main`, then tag and push: `git tag vx.y.z && git push origin vx.y.z`.
 3. The **Release** workflow builds the Windows installer and the Linux packages, signs them with
    the `TAURI_SIGNING_PRIVATE_KEY` secret and drafts a release with them, their `.sig` files and
-   `latest.json`. The changelog
-   section becomes the release notes shown in the app.
-4. Check the draft and press **Publish**. From then on every installed Paperlight offers the
+   `latest.json`. The changelog section becomes the release notes shown in the app.
+4. Wait until the whole workflow is green (its last job checks that no package is missing), look
+   at the draft and press **Publish**. A published release can't be changed. To build a tag again,
+   delete its draft first. From then on every installed Paperlight offers the
    update on its next check.
 
 Never change the updater public key in `tauri.conf.json` unless you mean to: installed copies

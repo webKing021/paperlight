@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useUi } from "../stores/ui";
+import { loadTheme, THEME_KEY, useUi } from "../stores/ui";
 
 /**
  * Applies the chosen theme to <html>, following the OS setting in "system" mode. public/boot.js
@@ -18,4 +18,13 @@ export function useApplyTheme() {
     media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
   }, [theme]);
+
+  // Chosen in the other window (main or quick search): each has its own store.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === THEME_KEY) useUi.setState({ theme: loadTheme() });
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 }

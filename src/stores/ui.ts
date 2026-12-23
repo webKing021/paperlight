@@ -16,10 +16,16 @@ export type View =
   | { type: "kind"; kind: FileKind }
   | { type: "tag"; id: number };
 
+const PAGES = new Set<View["type"]>(["overview", "duplicates", "storage", "settings"]);
+
 export interface Sort {
   key: SortKey;
   ascending: boolean;
 }
+
+/** Clicking the current column turns its order around; another one starts the usual way. */
+export const nextSort = (sort: Sort, key: SortKey): Sort =>
+  sort.key === key ? { key, ascending: !sort.ascending } : { key, ascending: key === "name" };
 
 export interface Toast {
   id: number;
@@ -77,9 +83,9 @@ function saveFlag(key: string, value: boolean) {
   }
 }
 
-const THEME_KEY = "paperlight.theme";
+export const THEME_KEY = "paperlight.theme";
 
-function loadTheme(): ThemeMode {
+export function loadTheme(): ThemeMode {
   try {
     const saved = localStorage.getItem(THEME_KEY);
     if (saved === "light" || saved === "dark" || saved === "system") return saved;
@@ -110,7 +116,9 @@ export const useUi = create<UiState>((set, get) => ({
     const next = order[(order.indexOf(get().theme) + 1) % order.length];
     get().setTheme(next);
   },
-  setView: (view) => set({ view }),
+  // Search results cover whatever view is open, so a page that lists no documents itself could
+  // not be seen while there is something in the search box.
+  setView: (view) => set(PAGES.has(view.type) ? { view, query: "" } : { view }),
   setQuery: (query) => set({ query }),
   selectedId: null,
   setSelectedId: (selectedId) => set({ selectedId }),

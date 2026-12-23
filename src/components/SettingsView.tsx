@@ -18,8 +18,8 @@ import {
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type FormatInfo, type RootInfo, type SettingsInfo } from "../lib/api";
 import { FILE_KINDS, KIND_ORDER } from "../lib/fileKinds";
-import { formatRelative, formatSize } from "../lib/format";
-import { IS_WINDOWS, MATCH_LABEL, SEP, START_LABEL, SUPER_KEY } from "../lib/platform";
+import { formatRelative, formatSize, plural } from "../lib/format";
+import { IS_WINDOWS, MATCH_LABEL, SEP, START_LABEL, SUPER_KEY, hotkeyLabel } from "../lib/platform";
 import { useIndex } from "../stores";
 import { useUi, type ThemeMode } from "../stores/ui";
 import { useUpdates } from "../stores/updates";
@@ -50,15 +50,17 @@ export default function SettingsView() {
   // Reload after scans and live changes (document counts, index size).
   useEffect(load, [load, revision, scanning]);
 
-  /** Runs a change, then refreshes this page and the rest of the app. */
+  /** Runs a change, then refreshes this page and the rest of the app. True if it worked. */
   const change = async (fn: () => Promise<unknown>, rescan = false) => {
     try {
       await fn();
       if (rescan) await startScan();
       touched();
       load();
+      return true;
     } catch (e) {
       toast(String(e), "error");
+      return false;
     }
   };
 
@@ -84,7 +86,7 @@ export default function SettingsView() {
   );
 }
 
-type Change = (fn: () => Promise<unknown>, rescan?: boolean) => Promise<void>;
+type Change = (fn: () => Promise<unknown>, rescan?: boolean) => Promise<boolean>;
 
 function Section({
   title,
@@ -212,6 +214,7 @@ function Locations({
   refreshOverview: () => Promise<void>;
 }) {
   const [confirm, setConfirm] = useState<number | null>(null);
+  const watchLimited = useIndex((s) => s.overview?.watchLimited);
 
   const add = async () => {
     const picked = await open({ directory: true, multiple: true, title: "Choose folders to index" });
@@ -260,6 +263,16 @@ function Locations({
         )}
       </Card>
       <Note>Paused locations keep what is already indexed but aren't watched or rescanned.</Note>
+      {watchLimited && (
+        <Note>
+          Linux limits how many folders can be watched, and that limit is reached. Changes in the
+          folders left over show up within about 15 minutes instead of at once. To raise the
+          limit, run this in a terminal, then quit Paperlight from the tray and open it again:
+          <code className="mt-1.5 block select-all break-all rounded-md bg-paper-2 px-3 py-2 text-ink-2">
+            echo fs.inotify.max_user_watches=1048576 | sudo tee /etc/sysctl.d/60-paperlight.conf && sudo sysctl --system
+          </code>
+        </Note>
+      )}
     </Section>
   );
 }
@@ -282,7 +295,7 @@ function LocationRow({
         </IconBox>
       }
       title={<span className={clsx(!root.enabled && "text-pencil")}>{drive ? `Local disk (${drive})` : root.path}</span>}
-      hint={`${root.count.toLocaleString()} ${root.count === 1 ? "document" : "documents"}${root.enabled ? "" : " · paused"}`}
+      hint={`${plural(root.count, "document")}${root.enabled ? "" : " · paused"}`}
     >
       <RemoveButton title="Remove location" onClick={onRemove} />
       <Switch checked={root.enabled} onChange={onToggle} label={`Watch ${root.path}`} />
@@ -303,12 +316,15 @@ function Formats() {
   const [draft, setDraft] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
 
+  // The counts follow the index. What was switched but not applied yet stays as it is.
+  const loaded = useRef(false);
   useEffect(() => {
     api.listFormats().then((list) => {
       setFormats(list);
-      setDraft(new Set(list.filter((f) => !f.enabled).map((f) => f.ext)));
-    }, () => {});
-  }, [revision]);
+      if (!loaded.current) setDraft(new Set(list.filter((f) => !f.enabled).map((f) => f.ext)));
+      loaded.current = true;
+    }, (e) => toast(String(e), "error"));
+  }, [revision, toast]);
 
   if (!formats) return null;
 
@@ -333,7 +349,7 @@ function Formats() {
     setBusy(true);
     try {
       const removed = await api.setFormats([...draft]);
-      if (removed > 0) toast(`${removed.toLocaleString()} documents removed from Paperlight`);
+      if (removed > 0) toast(`${plural(removed, "document")} removed from Paperlight`);
       if (turnedOn.length > 0) await startScan();
       touched();
     } catch (e) {
@@ -401,7 +417,7 @@ function Formats() {
               ? "Keep at least one format."
               : [
                   turnedOff.length > 0 &&
-                    `Removes ${removes.toLocaleString()} ${removes === 1 ? "document" : "documents"} (with their favourites and tags)`,
+                    `Removes ${plural(removes, "document")} (with their favourites and tags)`,
                   turnedOn.length > 0 && "rescans to find the formats you added",
                 ]
                   .filter(Boolean)
@@ -434,11 +450,11 @@ function Exclusions({ info, change }: { info: SettingsInfo; change: Change }) {
   const add = async (value: string) => {
     const p = value.trim();
     if (!p) return;
-    await change(async () => {
+    const added = await change(async () => {
       const removed = await api.addExclusion(p);
-      if (removed > 0) toast(`${removed.toLocaleString()} documents removed from Paperlight`);
+      if (removed > 0) toast(`${plural(removed, "document")} removed from Paperlight`);
     });
-    setPattern("");
+    if (added) setPattern("");
   };
 
   const choose = async () => {
@@ -483,8 +499,8 @@ function Exclusions({ info, change }: { info: SettingsInfo; change: Change }) {
         </div>
       </Card>
       <Note>
-        The Recycle Bin and folders whose names start with $ or a dot are always skipped. You can
-        also right-click any document and choose Exclude folder.
+        {IS_WINDOWS ? "The Recycle Bin and folders" : "Folders"} whose names start with $ or a dot
+        are always skipped. You can also right-click any document and choose Exclude folder.
       </Note>
     </Section>
   );
@@ -599,7 +615,7 @@ function HotkeyRow({ info, change }: { info: SettingsInfo; change: Change }) {
       }
     >
       <Kbd className="h-6 px-2 text-[12px] text-ink-2">
-        {recording ? "Press keys…" : (info.hotkey?.replace("Super", SUPER_KEY) ?? "Unavailable")}
+        {recording ? "Press keys…" : (info.hotkey ? hotkeyLabel(info.hotkey) : "Unavailable")}
       </Kbd>
       {info.hotkeyCustom && !recording && <Button onClick={() => saveRef.current(null)}>Reset</Button>}
       <Button onClick={() => setRecording((r) => !r)}>{recording ? "Cancel" : "Change"}</Button>
@@ -638,8 +654,10 @@ function IndexSection({ info, change }: { info: SettingsInfo; change: Change }) 
                 tone="danger"
                 onClick={() => {
                   setConfirmReset(false);
-                  change(() => api.resetIndex());
-                  useIndex.setState({ duplicateSets: null });
+                  change(async () => {
+                    await api.resetIndex();
+                    useIndex.setState({ duplicates: null });
+                  });
                 }}
               >
                 Reset index

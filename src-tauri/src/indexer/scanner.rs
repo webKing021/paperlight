@@ -4,7 +4,7 @@
 //! of the index and writes only the differences, so rescanning an unchanged disk costs almost
 //! no database I/O.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -71,8 +71,8 @@ impl Drop for BackgroundGuard {
     }
 }
 
-/// Syncs all enabled roots. Files not found again are removed, but only for roots that were
-/// walked to completion, so a cancelled scan or an unplugged drive never loses data.
+/// Syncs all enabled roots. Files not found again are removed, but only where the scan could
+/// really look: a cancelled scan, an unplugged drive or an unreadable folder never loses data.
 pub fn scan(
     db: &Db,
     cancel: &AtomicBool,
@@ -103,27 +103,35 @@ pub fn scan(
             summary.cancelled = true;
             break;
         }
-        if !Path::new(&root.path).is_dir() {
+        if !roots::is_online(&root.path) {
             continue; // drive offline or folder gone: keep its rows until it comes back
         }
         let mut known = files::snapshot(&db.reader(), root.id)?;
-        let walker = Walker {
+        let mut walker = Walker {
             db,
             root,
             exclusions: &exclusions,
             formats: &formats,
             pool: &pool,
             cancel,
+            unreadable: HashSet::new(),
         };
         if !walker.run(&mut known, &mut summary, &mut on_progress)? {
             summary.cancelled = true;
             break;
         }
+        crate::content::retry_unreachable(&db.writer(), root.id)?;
         // Whatever is left in the snapshot was not found on disk any more.
-        let gone: Vec<i64> = known.values().map(|k| k.id).collect();
-        if !gone.is_empty() {
+        known.retain(|path, _| !walker.could_not_look(path));
+        if !known.is_empty() {
             let mut conn = db.writer();
             let tx = conn.transaction()?;
+            let mut gone = Vec::new();
+            for k in known.values() {
+                if files::is_still_there(&tx, k)? {
+                    gone.push(k.id);
+                }
+            }
             summary.removed += files::delete_ids(&tx, &gone)? as u64;
             tx.commit()?;
         }
@@ -149,13 +157,15 @@ struct Walker<'a> {
     formats: &'a Formats,
     pool: &'a Arc<jwalk::rayon::ThreadPool>,
     cancel: &'a AtomicBool,
+    /// Lower-case paths of folders and files that are there but could not be read.
+    unreadable: HashSet<String>,
 }
 
 /// Documents waiting to be written, flushed in batches.
 #[derive(Default)]
 struct Pending {
     inserts: Vec<FileRecord>,
-    updates: Vec<(i64, FileRecord)>,
+    updates: Vec<(Known, FileRecord)>,
 }
 
 impl Pending {
@@ -167,31 +177,20 @@ impl Pending {
 impl Walker<'_> {
     /// Walks the root, removing every file it finds from `known`. Returns `false` if cancelled.
     fn run(
-        &self,
+        &mut self,
         known: &mut HashMap<String, Known>,
         summary: &mut ScanSummary,
         on_progress: &mut impl FnMut(&ScanProgress),
     ) -> AppResult<bool> {
-        let ex = Arc::clone(self.exclusions);
-        let location = self.root.path.clone();
-        let walk = WalkDir::new(&self.root.path)
-            .skip_hidden(false)
-            .follow_links(false)
-            .parallelism(Parallelism::RayonExistingPool {
+        let walk = walk_wanted(
+            Path::new(&self.root.path),
+            &self.root.path,
+            Arc::clone(self.exclusions),
+            Parallelism::RayonExistingPool {
                 pool: Arc::clone(self.pool),
                 busy_timeout: None,
-            })
-            .process_read_dir(move |_depth, _dir, _state, children| {
-                // Prune excluded folders before jwalk descends into them.
-                children.retain(|entry| match entry {
-                    Ok(e) if e.file_type().is_dir() => !ex.is_excluded_dir_in(
-                        &location,
-                        &e.path().to_string_lossy(),
-                        &e.file_name().to_string_lossy(),
-                    ),
-                    _ => true,
-                });
-            });
+            },
+        );
 
         let mut pending = Pending::default();
         let mut last_emit = Instant::now();
@@ -210,11 +209,15 @@ impl Walker<'_> {
             }
             let entry = match entry {
                 Ok(e) => e,
-                Err(_) => {
-                    summary.errors += 1; // usually "access denied"
+                Err(e) => {
+                    self.failed(&e, &self.root.path.clone(), summary);
                     continue;
                 }
             };
+            // A folder that can't be opened is still listed; the reason is kept with it.
+            if let Some(e) = entry.read_children.as_ref().and_then(|c| c.error()) {
+                self.failed(e, &entry.path().to_string_lossy(), summary);
+            }
             let file_type = entry.file_type();
             if file_type.is_dir() {
                 summary.dirs_scanned += 1;
@@ -231,9 +234,14 @@ impl Walker<'_> {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(record) =
-                to_record(&entry.path(), name, self.formats, || entry.metadata().ok())
-            else {
+            let path = entry.path();
+            let record = to_record(&path, name, self.formats, || {
+                entry
+                    .metadata()
+                    .map_err(|e| self.failed(&e, &path.to_string_lossy(), summary))
+                    .ok()
+            });
+            let Some(record) = record else {
                 continue;
             };
             summary.files_found += 1;
@@ -241,7 +249,7 @@ impl Walker<'_> {
                 Some(k) if k.matches(&record) => {}
                 Some(k) => {
                     summary.updated += 1;
-                    pending.updates.push((k.id, record));
+                    pending.updates.push((k, record));
                 }
                 None => {
                     summary.added += 1;
@@ -260,6 +268,26 @@ impl Walker<'_> {
         Ok(true)
     }
 
+    /// Notes something that is there but can't be read (usually "access denied"), so that what
+    /// the index knows about it is kept. What was deleted a moment ago is simply gone.
+    fn failed(&mut self, error: &jwalk::Error, path: &str, summary: &mut ScanSummary) {
+        let gone = error
+            .io_error()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !gone {
+            summary.errors += 1;
+            self.unreadable.insert(path.to_lowercase());
+        }
+    }
+
+    /// True if `path` (lower case) or a folder above it could not be read.
+    fn could_not_look(&self, path: &str) -> bool {
+        !self.unreadable.is_empty()
+            && Path::new(path)
+                .ancestors()
+                .any(|p| self.unreadable.contains(p.to_string_lossy().as_ref()))
+    }
+
     fn flush(&self, pending: &mut Pending) -> AppResult<()> {
         if pending.len() == 0 {
             return Ok(());
@@ -267,13 +295,50 @@ impl Walker<'_> {
         let now = now_ms();
         let mut conn = self.db.writer();
         let tx = conn.transaction()?;
-        files::insert_batch(&tx, self.root.id, now, &pending.inserts)?;
-        files::update_batch(&tx, now, &pending.updates)?;
+        // Nothing to keep when the location was removed while it was being scanned.
+        if roots::exists(&tx, self.root.id)? {
+            files::insert_batch(&tx, self.root.id, now, &pending.inserts)?;
+            let mut updates = Vec::with_capacity(pending.updates.len());
+            for (known, record) in pending.updates.drain(..) {
+                if files::is_still_there(&tx, &known)? {
+                    updates.push((known.id, record));
+                }
+            }
+            files::update_batch(&tx, now, &updates)?;
+        }
         tx.commit()?;
         pending.inserts.clear();
         pending.updates.clear();
         Ok(())
     }
+}
+
+/// Walks `dir`, which lies in `location`, without entering excluded folders.
+pub fn walk_wanted(
+    dir: &Path,
+    location: &str,
+    exclusions: Arc<Exclusions>,
+    parallelism: Parallelism,
+) -> WalkDir {
+    let location = location.to_string();
+    WalkDir::new(dir)
+        .skip_hidden(false)
+        .follow_links(false)
+        .parallelism(parallelism)
+        .process_read_dir(move |depth, _dir, _state, children| {
+            // `dir` itself comes first, without a depth. It was chosen, whatever its name is.
+            if depth.is_none() {
+                return;
+            }
+            children.retain(|entry| match entry {
+                Ok(e) if e.file_type().is_dir() => !exclusions.is_excluded_dir_in(
+                    &location,
+                    &e.path().to_string_lossy(),
+                    &e.file_name().to_string_lossy(),
+                ),
+                _ => true,
+            });
+        })
 }
 
 /// Builds an index record if `name` is a document; metadata is only read for documents.
@@ -410,6 +475,101 @@ mod tests {
         run(&db);
         let summary = scan(&db, &AtomicBool::new(true), ScanMode::Background, |_| {}).unwrap();
         assert!(summary.cancelled);
+        assert_eq!(names(&db).len(), 3);
+    }
+
+    /// Runs `during` once, in the middle of a scan.
+    fn run_while(db: &Db, during: impl FnOnce()) -> ScanSummary {
+        let mut during = Some(during);
+        scan(db, &AtomicBool::new(false), ScanMode::Foreground, |_| {
+            if let Some(act) = during.take() {
+                act();
+            }
+        })
+        .unwrap()
+    }
+
+    fn id_of(db: &Db, path: &Path) -> Option<i64> {
+        files::find_by_path(&db.reader(), &path.to_string_lossy())
+            .unwrap()
+            .map(|r| r.id)
+    }
+
+    #[test]
+    fn empty_location_counts_as_offline() {
+        let (_tmp, db, docs) = setup();
+        run(&db);
+        // What a drive that isn't mounted looks like on Linux.
+        fs::remove_dir_all(&docs).unwrap();
+        fs::create_dir(&docs).unwrap();
+        assert_eq!(run(&db).removed, 0);
+        assert_eq!(names(&db).len(), 3);
+    }
+
+    #[test]
+    fn adding_a_folder_above_during_a_scan_keeps_the_rows() {
+        let (tmp, db, docs) = setup();
+        run(&db);
+        let budget = docs.join("Budget.XLSX");
+        let id = id_of(&db, &budget);
+        assert!(id.is_some());
+        let above = tmp.path().to_string_lossy().into_owned();
+        run_while(&db, || {
+            roots::add_root(&mut db.writer(), &above).unwrap();
+        });
+        assert_eq!(id_of(&db, &budget), id);
+        run(&db);
+        assert_eq!(id_of(&db, &budget), id);
+    }
+
+    #[test]
+    fn document_moved_by_the_watcher_during_a_scan_is_kept() {
+        let (_tmp, db, docs) = setup();
+        run(&db);
+        let (old, new) = (docs.join("Clients"), docs.join("Customers"));
+        let id = id_of(&db, &old.join("Acme").join("Proposal.docx"));
+        run_while(&db, || {
+            fs::rename(&old, &new).unwrap();
+            let (from, to) = (old.to_string_lossy(), new.to_string_lossy());
+            files::move_prefix(&db.writer(), &from, &to).unwrap();
+        });
+        assert!(id.is_some());
+        assert_eq!(id_of(&db, &new.join("Acme").join("Proposal.docx")), id);
+    }
+
+    #[test]
+    fn a_chosen_folder_is_indexed_whatever_its_name() {
+        let (_tmp, db, docs) = setup();
+        let chosen = docs.join("node_modules");
+        let root = roots::list_roots(&db.reader()).unwrap().remove(0);
+        roots::remove_root(&db.writer(), root.id).unwrap();
+        roots::add_root(&mut db.writer(), &chosen.to_string_lossy()).unwrap();
+        run(&db);
+        assert_eq!(names(&db), ["readme.pdf"]);
+    }
+
+    #[test]
+    fn removing_a_location_during_its_scan_is_not_an_error() {
+        let (_tmp, db, _docs) = setup();
+        let root = roots::list_roots(&db.reader()).unwrap().remove(0);
+        run_while(&db, || roots::remove_root(&db.writer(), root.id).unwrap());
+        assert!(names(&db).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_folder_keeps_its_rows() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, db, docs) = setup();
+        run(&db);
+        let clients = docs.join("Clients");
+        let mode = |mode| fs::set_permissions(&clients, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        let blocked = fs::read_dir(&clients).is_err(); // the administrator can read it anyway
+        let summary = run(&db);
+        mode(0o755);
+        assert_eq!(summary.removed, 0);
+        assert_eq!(summary.errors > 0, blocked);
         assert_eq!(names(&db).len(), 3);
     }
 

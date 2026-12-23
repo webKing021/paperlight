@@ -20,7 +20,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../lib/api";
 import type { FileKind } from "../lib/fileKinds";
 import { useIndex } from "../stores";
-import { IS_WINDOWS, MATCH_LABEL, START_LABEL } from "../lib/platform";
+import { IS_WINDOWS, MATCH_LABEL, START_LABEL, hotkeyLabel } from "../lib/platform";
 import { useUi, type ThemeMode } from "../stores/ui";
 import { FileIcon } from "./FileIcon";
 import { Mark } from "./Mark";
@@ -219,7 +219,12 @@ function Locations({
   };
 
   const remove = async (id: number) => {
-    await api.removeRoot(id);
+    setError(null);
+    try {
+      await api.removeRoot(id);
+    } catch (e) {
+      setError(String(e));
+    }
     refresh();
   };
 
@@ -329,7 +334,7 @@ function Preferences({
               : "Every shortcut Paperlight could use is taken by another app right now."
           }
         >
-          {hotkey && <Kbd className="h-6 px-2 text-[12px] text-ink-2">{hotkey}</Kbd>}
+          {hotkey && <Kbd className="h-6 px-2 text-[12px] text-ink-2">{hotkeyLabel(hotkey)}</Kbd>}
         </PrefRow>
         <PrefRow title="Theme">
           <div className="flex rounded-lg bg-paper-2 p-0.5">
