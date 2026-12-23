@@ -19,6 +19,7 @@ use crate::db::files::{self, Alike, FileRecord, Known};
 use crate::db::roots::{self, Root};
 use crate::db::{now_ms, Db};
 use crate::error::AppResult;
+use crate::paths;
 
 const BATCH_SIZE: usize = 1_000;
 /// Setting with the time since when documents count as new, while a scan is still to be completed.
@@ -322,7 +323,7 @@ impl Walker<'_> {
                 continue;
             };
             summary.files_found += 1;
-            match known.remove(&record.path.to_lowercase()) {
+            match known.remove(&paths::key(&record.path)) {
                 Some(k) if k.matches(&record) => {}
                 Some(k) => {
                     summary.updated += 1;
@@ -353,7 +354,7 @@ impl Walker<'_> {
             .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         if !gone {
             summary.errors += 1;
-            self.unreadable.insert(path.to_lowercase());
+            self.unreadable.insert(paths::key(path));
         }
     }
 
@@ -730,6 +731,30 @@ mod tests {
         fs::remove_dir_all(docs.join("New")).unwrap();
         run(&db);
         assert_eq!(id_of(&db, &docs.join("Plan.xlsx")), Some(id));
+    }
+
+    #[test]
+    fn names_that_differ_in_case_are_as_many_files_as_on_disk() {
+        let (_tmp, db, docs) = setup();
+        fs::write(docs.join("Tax.pdf"), b"one").unwrap();
+        fs::write(docs.join("tax.pdf"), b"another").unwrap();
+        fs::create_dir_all(docs.join("clients")).unwrap();
+        fs::write(docs.join("clients").join("a.pdf"), b"a").unwrap();
+        let on_disk = fs::read_dir(&docs)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().eq_ignore_ascii_case("tax.pdf")
+            })
+            .count();
+        assert_eq!(on_disk, if paths::CASE_MATTERS { 2 } else { 1 });
+        run(&db);
+        let indexed = names(&db)
+            .iter()
+            .filter(|n| n.eq_ignore_ascii_case("tax.pdf"))
+            .count();
+        assert_eq!(indexed, on_disk);
+        assert!(!run(&db).changed());
     }
 
     #[test]

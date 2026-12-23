@@ -1,14 +1,13 @@
 //! Background reading of document text for full-text search.
 //!
 //! One thread, background CPU/disk priority, asleep (blocked on a channel) whenever there is
-//! nothing to read. Newest documents are read first. Each file is read on a short-lived
-//! helper thread with a panic guard and a timeout, so a corrupt or pathological document can
-//! never crash or stall Paperlight. Text is re-read only when a file's size or date changes.
+//! nothing to read. Newest documents are read first. The reading itself happens in a process of
+//! its own with a time limit (see worker.rs), so a corrupt or pathological document can never
+//! crash or stall Paperlight. Text is re-read only when a file's size or date changes.
 
 pub mod extract;
+pub mod worker;
 
-use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -16,11 +15,12 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::db::{roots, Db};
+use crate::db::Db;
 use crate::error::AppResult;
 use crate::indexer::priority;
 use crate::state::{lock, AppState};
 use extract::Extracted;
+use worker::Reader;
 
 // content_status: 0 = waiting, 1 = read, 2 = skipped, 3 = failed, 4 = could not be opened
 const DONE: i64 = 1;
@@ -34,9 +34,9 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// A short breather between files keeps disk usage gentle during large backlogs.
 const PAUSE: Duration = Duration::from_millis(15);
 const BATCH: i64 = 8;
-/// How long to wait when the index can't be written (a full disk), instead of reading the same
-/// documents over and over.
-const STORE_RETRY: Duration = Duration::from_secs(60);
+/// How long to wait when nothing can be read or the index can't be written (a full disk), instead
+/// of trying the same documents over and over.
+const RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,55 +72,10 @@ pub fn wake(app: &AppHandle) {
     }
 }
 
-/// Setting that names the document being read right now, as `<id>:<attempts>`.
-///
-/// A parser can do worse than panic: run out of memory or overflow its stack, which ends the
-/// whole process and can't be caught. The document would then still be waiting on the next
-/// launch, be read first again (newest first) and end Paperlight again, every time. So the
-/// reader notes which document it is on, and gives up on one that was being read when
-/// Paperlight died [`MAX_INTERRUPTED`] times in a row. Twice, not once, so that a shutdown or
-/// an update that happens to interrupt a read doesn't cost a healthy document its text.
-const READING_KEY: &str = "content_reading";
-const MAX_INTERRUPTED: u32 = 2;
-
-fn reading_note(conn: &Connection) -> AppResult<Option<(i64, u32)>> {
-    Ok(roots::get_setting(conn, READING_KEY)?.and_then(|v| {
-        let (id, attempts) = v.split_once(':')?;
-        Some((id.parse().ok()?, attempts.parse().ok()?))
-    }))
-}
-
-/// Run once when the reader starts: marks a document that keeps ending Paperlight as failed.
-fn give_up_on_crasher(db: &Db) -> AppResult<()> {
-    let conn = db.writer();
-    if let Some((id, attempts)) = reading_note(&conn)? {
-        if attempts >= MAX_INTERRUPTED {
-            conn.execute(
-                "UPDATE files SET content_status = ?2 WHERE id = ?1 AND content_status = 0",
-                params![id, FAILED],
-            )?;
-            roots::remove_setting(&conn, READING_KEY)?;
-        }
-    }
-    Ok(())
-}
-
-/// Notes that `id` is about to be read, counting up if the last read of it never finished.
-fn note_reading(db: &Db, id: i64) -> AppResult<()> {
-    let conn = db.writer();
-    let attempts = match reading_note(&conn)? {
-        Some((previous, attempts)) if previous == id => attempts + 1,
-        _ => 1,
-    };
-    roots::set_setting(&conn, READING_KEY, &format!("{id}:{attempts}"))
-}
-
 fn run(app: AppHandle, rx: Receiver<()>) {
     priority::enter_background();
     let state = app.state::<AppState>();
-    if let Err(e) = give_up_on_crasher(&state.db) {
-        eprintln!("paperlight: could not check the last read: {e}");
-    }
+    let mut reader = Reader::new(TIMEOUT);
     let mut last_emit = Instant::now();
     let mut busy = false;
     loop {
@@ -129,6 +84,7 @@ fn run(app: AppHandle, rx: Receiver<()>) {
         if jobs.is_empty() {
             if busy {
                 busy = false;
+                reader.rest();
                 let _ = app.emit("content-progress", ContentProgress { pending: 0 });
             }
             // Sleep until something changes; ends when the app shuts down.
@@ -139,13 +95,11 @@ fn run(app: AppHandle, rx: Receiver<()>) {
         }
         busy = true;
         for job in jobs {
-            if let Err(e) = note_reading(&state.db, job.id) {
-                eprintln!("paperlight: could not note the read of {}: {e}", job.path);
-            }
-            let (status, text) = read_with_timeout(&job);
-            if let Err(e) = store(&state.db, &job, status, text.as_deref()) {
-                eprintln!("paperlight: could not store text of {}: {e}", job.path);
-                std::thread::sleep(STORE_RETRY);
+            let done = read(&mut reader, &job)
+                .and_then(|(status, text)| store(&state.db, &job, status, text.as_deref()));
+            if let Err(e) = done {
+                eprintln!("paperlight: could not read {}: {e}", job.path);
+                std::thread::sleep(RETRY);
                 break;
             }
             if last_emit.elapsed() > Duration::from_millis(700) {
@@ -193,28 +147,14 @@ pub fn pending_count(conn: &Connection) -> AppResult<i64> {
     )?)
 }
 
-fn read_with_timeout(job: &Job) -> (i64, Option<String>) {
-    let (tx, rx) = mpsc::channel();
-    let path = PathBuf::from(&job.path);
-    let ext = job.ext.clone();
-    let spawned = std::thread::Builder::new()
-        .name("paperlight-read".into())
-        .spawn(move || {
-            priority::enter_background();
-            let result =
-                std::panic::catch_unwind(AssertUnwindSafe(|| extract::extract(&path, &ext)));
-            let _ = tx.send(result);
-        });
-    if spawned.is_err() {
-        return (FAILED, None);
-    }
-    match rx.recv_timeout(TIMEOUT) {
-        Ok(Ok(Ok(Extracted::Text(text)))) => (DONE, Some(text)),
-        Ok(Ok(Ok(Extracted::Unsupported))) => (SKIPPED, None),
-        Ok(Ok(Ok(Extracted::Unreachable))) => (UNREACHABLE, None),
-        // An error, a panic inside a parser, or a timeout (the helper thread is abandoned).
-        _ => (FAILED, None),
-    }
+/// The new status of a document and its text. An error says nothing about the document.
+fn read(reader: &mut Reader, job: &Job) -> AppResult<(i64, Option<String>)> {
+    Ok(match reader.read(&job.path, &job.ext)? {
+        Ok(Extracted::Text(text)) => (DONE, Some(text)),
+        Ok(Extracted::Unsupported) => (SKIPPED, None),
+        Ok(Extracted::Unreachable) => (UNREACHABLE, None),
+        Err(_) => (FAILED, None),
+    })
 }
 
 fn store(db: &Db, job: &Job, status: i64, text: Option<&str>) -> AppResult<()> {
@@ -230,8 +170,6 @@ fn store(db: &Db, job: &Job, status: i64, text: Option<&str>) -> AppResult<()> {
     if current > 0 && status != UNREACHABLE {
         crate::db::text::set(&tx, job.id, text)?;
     }
-    // The read finished (well or badly), so it is no longer "the one being read".
-    roots::remove_setting(&tx, READING_KEY)?;
     tx.commit()?;
     Ok(())
 }
@@ -240,6 +178,7 @@ fn store(db: &Db, job: &Job, status: i64, text: Option<&str>) -> AppResult<()> {
 mod tests {
     use super::*;
     use crate::db::files::{insert_batch, FileRecord};
+    use crate::db::roots;
 
     fn db_with_file() -> (tempfile::TempDir, Db, Job) {
         let tmp = tempfile::tempdir().unwrap();
@@ -276,26 +215,6 @@ mod tests {
     }
 
     #[test]
-    fn a_document_that_keeps_ending_the_app_is_given_up_on() {
-        let (_tmp, db, job) = db_with_file();
-
-        // First launch: the read starts and Paperlight dies before it is stored.
-        give_up_on_crasher(&db).unwrap();
-        note_reading(&db, job.id).unwrap();
-
-        // Second launch: one interrupted read can be bad luck, so it is tried again.
-        give_up_on_crasher(&db).unwrap();
-        assert_eq!(status(&db, job.id), 0);
-        note_reading(&db, job.id).unwrap();
-
-        // Third launch: twice in a row is the document's doing. It is not read again.
-        give_up_on_crasher(&db).unwrap();
-        assert_eq!(status(&db, job.id), FAILED);
-        assert!(next_jobs(&db).unwrap().is_empty());
-        assert_eq!(reading_note(&db.reader()).unwrap(), None);
-    }
-
-    #[test]
     fn text_of_a_document_that_left_the_index_is_not_kept() {
         let (_tmp, db, job) = db_with_file();
         crate::db::files::delete_ids(&db.writer(), &[job.id]).unwrap();
@@ -311,18 +230,9 @@ mod tests {
     fn a_document_that_could_not_be_opened_is_tried_again() {
         let (_tmp, db, job) = db_with_file();
         store(&db, &job, DONE, Some("some text")).unwrap();
-        let (status_read, text) = read_with_timeout(&Job {
-            path: "no such file.pdf".into(),
-            ext: "pdf".into(),
-            ..job
-        });
-        assert_eq!((status_read, text.as_deref()), (UNREACHABLE, None));
-        let job = Job {
-            path: String::new(),
-            ext: String::new(),
-            ..job
-        };
-        store(&db, &job, status_read, None).unwrap();
+        let missing = extract::extract(std::path::Path::new("no such file.pdf"), "pdf");
+        assert!(matches!(missing, Ok(Extracted::Unreachable)));
+        store(&db, &job, UNREACHABLE, None).unwrap();
         let kept: i64 = db
             .reader()
             .query_row("SELECT COUNT(*) FROM doc_text", [], |r| r.get(0))
@@ -332,20 +242,5 @@ mod tests {
         let root = roots::list_roots(&db.reader()).unwrap().remove(0);
         retry_unreachable(&db.writer(), root.id).unwrap();
         assert_eq!(status(&db, job.id), 0);
-    }
-
-    #[test]
-    fn a_read_that_finishes_leaves_no_note_behind() {
-        let (_tmp, db, job) = db_with_file();
-        note_reading(&db, job.id).unwrap();
-        assert_eq!(reading_note(&db.reader()).unwrap(), Some((job.id, 1)));
-
-        store(&db, &job, DONE, Some("some text")).unwrap();
-        assert_eq!(status(&db, job.id), DONE);
-        assert_eq!(reading_note(&db.reader()).unwrap(), None);
-
-        // So an interruption much later, on a new version of the file, starts counting at one.
-        note_reading(&db, job.id).unwrap();
-        assert_eq!(reading_note(&db.reader()).unwrap(), Some((job.id, 1)));
     }
 }
