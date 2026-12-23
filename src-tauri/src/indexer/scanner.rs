@@ -21,7 +21,7 @@ use crate::db::{now_ms, Db};
 use crate::error::AppResult;
 
 const BATCH_SIZE: usize = 1_000;
-/// Setting with the start of the first scan since the last complete one.
+/// Setting with the time since when documents count as new, while a scan is still to be completed.
 const SINCE_KEY: &str = "scan_since";
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
 
@@ -100,18 +100,21 @@ pub fn scan(
     let exclusions = Arc::new(Exclusions::new(&patterns));
     let pool = priority::walker_pool(background)?;
     let mut summary = ScanSummary::default();
-    // Kept until a scan completes: what a stopped one found is still news to the next.
+    // What the watcher or a stopped scan found since the last complete one is still new here.
     let since = {
         let conn = db.writer();
-        match roots::get_setting(&conn, SINCE_KEY)?.and_then(|v| v.parse().ok()) {
+        let time = |key| -> AppResult<Option<i64>> {
+            Ok(roots::get_setting(&conn, key)?.and_then(|v| v.parse().ok()))
+        };
+        let since = match time(SINCE_KEY)? {
             Some(since) => since,
-            None => {
-                let now = now_ms();
-                roots::set_setting(&conn, SINCE_KEY, &now.to_string())?;
-                now
-            }
-        }
+            None => time("last_scan_at")?.unwrap_or_else(now_ms),
+        };
+        roots::set_setting(&conn, SINCE_KEY, &since.to_string())?;
+        since
     };
+    // Documents moved away from a drive that is offline are only missed when it comes back.
+    let mut skipped = false;
     let mut gone = Vec::new();
 
     for root in root_list.iter().filter(|r| r.enabled) {
@@ -120,6 +123,7 @@ pub fn scan(
             break;
         }
         if !roots::is_online(&root.path) {
+            skipped = true;
             continue; // drive offline or folder gone: keep its rows until it comes back
         }
         let mut known = files::snapshot(&db.reader(), root.id)?;
@@ -137,6 +141,7 @@ pub fn scan(
             break;
         }
         if !roots::is_online(&root.path) {
+            skipped = true;
             continue; // unplugged meanwhile: everything after that only looked deleted
         }
         crate::content::retry_unreachable(&db.writer(), root.id)?;
@@ -149,14 +154,20 @@ pub fn scan(
         // Only after all locations, because a document may have moved to another one.
         // By now some may be back, like a file that was just being saved.
         gone.retain(|(k, root)| {
-            !is_file(&k.path) || exclusions.is_excluded_below(&root.path, Path::new(&k.path))
+            let path = Path::new(&k.path);
+            let ext = path.extension().unwrap_or_default().to_string_lossy();
+            !is_file(&k.path)
+                || !formats.is_enabled(&ext.to_lowercase())
+                || exclusions.is_excluded_below(&root.path, path)
         });
         let gone = gone.into_iter().map(|(k, _)| k).collect();
         settle_gone(db, gone, since, &mut summary)?;
         let conn = db.writer();
         summary.removed += files::remove_orphans(&conn)? as u64;
         roots::set_setting(&conn, "last_scan_at", &now_ms().to_string())?;
-        roots::remove_setting(&conn, SINCE_KEY)?;
+        if !skipped {
+            roots::remove_setting(&conn, SINCE_KEY)?;
+        }
         if summary.removed > 0 {
             // Give freed pages back to the OS so the index never grows without bound.
             crate::db::release_free_pages(&conn)?;
@@ -611,6 +622,49 @@ mod tests {
         assert!(id_of(&db, &to).is_some());
         run(&db);
         assert_eq!((id_of(&db, &from), id_of(&db, &to)), (None, Some(id)));
+    }
+
+    #[test]
+    fn follows_what_was_found_before_the_scan() {
+        let (tmp, db, docs) = setup();
+        let usb = tmp.path().join("usb");
+        fs::create_dir(&usb).unwrap();
+        fs::write(usb.join("Trip.pdf"), b"a trip").unwrap();
+        fs::write(usb.join("Other.pdf"), b"something else").unwrap();
+        roots::add_root(&mut db.writer(), &usb.to_string_lossy()).unwrap();
+        run(&db);
+        let id = id_of(&db, &usb.join("Trip.pdf"));
+        let mark = |sql: &str| db.writer().execute(sql, []).unwrap();
+        mark("UPDATE files SET is_favourite = 1, open_count = 2, last_opened_at = 5 WHERE name = 'Trip.pdf'");
+
+        // Moved from a drive that is unplugged during two scans, then opened at its new place.
+        fs::rename(usb.join("Trip.pdf"), docs.join("Trip.pdf")).unwrap();
+        fs::rename(&usb, tmp.path().join("unplugged")).unwrap();
+        run(&db);
+        run(&db);
+        mark("UPDATE files SET open_count = 1, last_opened_at = 9 WHERE name = 'Trip.pdf' AND is_favourite = 0");
+        fs::rename(tmp.path().join("unplugged"), &usb).unwrap();
+        run(&db);
+        assert_eq!(id_of(&db, &docs.join("Trip.pdf")), id);
+        let opened: (i64, i64, i64) = db
+            .reader()
+            .query_row(
+                "SELECT is_favourite, open_count, last_opened_at FROM files WHERE name = 'Trip.pdf'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(opened, (1, 3, 9));
+        assert_eq!(roots::get_setting(&db.reader(), SINCE_KEY).unwrap(), None);
+    }
+
+    #[test]
+    fn documents_of_a_format_that_was_turned_off_go() {
+        let (_tmp, db, _docs) = setup();
+        run(&db);
+        Formats::new(&["pdf"]).save(&db.writer()).unwrap();
+        run(&db);
+        assert!(!names(&db).iter().any(|n| n.ends_with(".pdf")));
     }
 
     #[test]
