@@ -20,7 +20,7 @@ const TEXT_STATUS: Record<number, string> = {
   0: "The text inside hasn't been read yet. It will be searchable in a moment.",
   2: "The text isn't read for this format (or the file is very large); its name is still searchable.",
   3: "This file's text couldn't be read; its name is still searchable.",
-  4: "This file can't be opened right now: it may be locked, on an unplugged drive or only in the cloud. Its name is still searchable.",
+  4: "This file couldn't be read this time: it may be locked, on an unplugged drive, only in the cloud, or it took too long. Paperlight tries again after the next scan.",
 };
 
 export function DetailsPane() {
