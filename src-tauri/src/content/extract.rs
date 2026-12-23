@@ -7,6 +7,7 @@ use std::path::Path;
 use calamine::{open_workbook_auto_from_rs, Data, Reader as _, Sheets};
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use serde::{Deserialize, Serialize};
 
 /// PDFs and spreadsheets larger than this are not read: their readers need the whole file in
 /// memory. The others read just the parts with text, however many pictures come with them.
@@ -14,7 +15,7 @@ const MAX_WHOLE_FILE_BYTES: u64 = 40 * 1024 * 1024;
 /// At most this many characters of text are kept per document.
 pub const MAX_TEXT_CHARS: usize = 200_000;
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Extracted {
     Text(String),
     /// Format we don't read (e.g. legacy binary .doc) or file too large.

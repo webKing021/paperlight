@@ -1,5 +1,5 @@
 import type { Root } from "./api";
-import { SEP } from "./platform";
+import { CASE_MATTERS, SEP } from "./platform";
 
 /** Without trailing separators ("D:\\" → "D:", "/" → ""). */
 const trim = (p: string) => {
@@ -8,10 +8,9 @@ const trim = (p: string) => {
   return p.slice(0, end);
 };
 
-/** True when `child` is `parent` or lies below it (case-insensitive, like the index). */
+/** True when `child` is `parent` or lies below it, compared like the index does. */
 export function isWithin(child: string, parent: string): boolean {
-  const c = trim(child).toLowerCase();
-  const p = trim(parent).toLowerCase();
+  const [c, p] = [child, parent].map((path) => (CASE_MATTERS ? trim(path) : trim(path).toLowerCase()));
   return c === p || c.startsWith(p + SEP);
 }
 

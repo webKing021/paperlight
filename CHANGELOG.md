@@ -24,8 +24,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   during a scan, a drive was not mounted, a folder above a location was added while scanning, or
   a folder was renamed or moved at the wrong moment. All of these now keep them.
 - Documents renamed or moved while Paperlight was closed keep their favourite, tags and history.
-- A damaged index no longer keeps Paperlight from starting: it is set aside, a new one is started,
-  and a message says so. Other problems at the start are shown too instead of nothing at all.
+- A damaged index no longer keeps Paperlight from starting: a new one is made with every favourite,
+  tag and setting that can still be read, and a message says so. Other problems at the start are
+  shown too instead of nothing at all.
+- A broken PDF or other document can no longer keep the processor busy or end Paperlight. Documents
+  are read in a small process of their own, which is stopped when it gets stuck.
+- Linux: files and folders whose names differ only in capital letters (`Tax.pdf`, `tax.pdf`) are
+  told apart. Before, only one of them was found.
 - An .xlsx or .xlsb file with a stray cell far away from the others no longer takes a lot of memory.
 - Windows: documents in a deleted folder with a name like `site.old` leave the list at once.
 - A folder you chose yourself is indexed whatever its name (`.notes`, for example).

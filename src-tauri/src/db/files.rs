@@ -9,7 +9,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppResult;
-use crate::paths::{prefix_bounds, SEP};
+use crate::paths::{self, prefix_bounds, SEP};
 
 /// A document found on disk, ready to be written to the index.
 #[derive(Debug, Clone)]
@@ -40,14 +40,14 @@ impl Known {
     }
 }
 
-/// Snapshot of every indexed file under a root, keyed by lower-case path.
+/// Snapshot of every indexed file under a root, by the key of its path.
 pub fn snapshot(conn: &Connection, root_id: i64) -> AppResult<HashMap<String, Known>> {
     let mut stmt =
         conn.prepare("SELECT id, path, name, size, modified_at FROM files WHERE root_id = ?1")?;
     let rows = stmt.query_map([root_id], |r| {
         let path: String = r.get(1)?;
         Ok((
-            path.to_lowercase(),
+            paths::key(&path),
             Known {
                 id: r.get(0)?,
                 path,

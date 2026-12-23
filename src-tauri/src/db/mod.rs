@@ -2,6 +2,7 @@
 //! querying while a scan is writing.
 
 pub mod files;
+mod rescue;
 pub mod roots;
 mod schema;
 pub mod tags;
@@ -51,9 +52,14 @@ impl Db {
         })
     }
 
-    /// Opens the index. One that is damaged beyond reading is set aside under another name and a
-    /// new one started; the second value is where the damaged one went.
-    pub fn open_or_replace(path: &Path) -> AppResult<(Self, Option<PathBuf>)> {
+    /// Opens the index. A damaged one is set aside under another name, and a new one made with
+    /// everything that can still be read from it.
+    pub fn open_or_replace(path: &Path) -> AppResult<(Self, Option<Damaged>)> {
+        // Made completely before anything is renamed, so that being interrupted loses nothing.
+        let fresh = path.with_extension("new.db");
+        if !path.exists() && fresh.exists() {
+            std::fs::rename(&fresh, path)?; // interrupted between the two renames below
+        }
         match Self::open(path) {
             Err(AppError::Db(e))
                 if matches!(
@@ -61,15 +67,31 @@ impl Db {
                     Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
                 ) =>
             {
-                let aside = path.with_extension(format!("damaged-{}.db", now_ms()));
-                std::fs::rename(path, &aside)?;
-                for suffix in ["-wal", "-shm"] {
-                    let from = with_suffix(path, suffix);
-                    if from.exists() {
-                        std::fs::rename(from, with_suffix(&aside, suffix))?;
+                for suffix in ["", "-wal", "-shm"] {
+                    let leftover = with_suffix(&fresh, suffix);
+                    if leftover.exists() {
+                        std::fs::remove_file(leftover)?;
                     }
                 }
-                Ok((Self::open(path)?, Some(aside)))
+                let new = Self::open(&fresh)?;
+                let all_rescued = rescue::copy_readable(path, &mut new.writer())?;
+                new.writer()
+                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                drop(new);
+
+                let moved_to = path.with_extension(format!("damaged-{}.db", now_ms()));
+                for suffix in ["-wal", "-shm", ""] {
+                    let from = with_suffix(path, suffix);
+                    if from.exists() {
+                        std::fs::rename(from, with_suffix(&moved_to, suffix))?;
+                    }
+                }
+                std::fs::rename(&fresh, path)?;
+                let damaged = Damaged {
+                    moved_to,
+                    all_rescued,
+                };
+                Ok((Self::open(path)?, Some(damaged)))
             }
             opened => Ok((opened?, None)),
         }
@@ -91,6 +113,14 @@ impl Db {
     pub fn reader(&self) -> MutexGuard<'_, Connection> {
         lock(&self.read)
     }
+}
+
+/// What became of a damaged index.
+#[derive(Debug, PartialEq)]
+pub struct Damaged {
+    pub moved_to: PathBuf,
+    /// False if favourites, tags or settings may be missing in the new one.
+    pub all_rescued: bool,
 }
 
 /// SQLite keeps its working files next to the database, named after it.
@@ -144,12 +174,21 @@ mod tests {
         let path = tmp.path().join("paperlight.db");
         std::fs::write(&path, "not a database at all ".repeat(100)).unwrap();
         let (db, aside) = Db::open_or_replace(&path).unwrap();
-        assert!(std::fs::read(aside.unwrap()).unwrap().starts_with(b"not a"));
+        let damaged = aside.unwrap();
+        assert!(!damaged.all_rescued);
+        let kept = std::fs::read(damaged.moved_to).unwrap();
+        assert!(kept.starts_with(b"not a"));
+        assert!(!path.with_extension("new.db").exists());
         roots::set_setting(&db.writer(), "x", "1").unwrap();
         drop(db);
         // A healthy one is opened as it is.
         let (db, aside) = Db::open_or_replace(&path).unwrap();
         assert_eq!(aside, None);
+        assert!(roots::get_setting(&db.reader(), "x").unwrap().is_some());
+        drop(db);
+        // Ended just before the new one got its name.
+        std::fs::rename(&path, path.with_extension("new.db")).unwrap();
+        let (db, _) = Db::open_or_replace(&path).unwrap();
         assert!(roots::get_setting(&db.reader(), "x").unwrap().is_some());
     }
 
